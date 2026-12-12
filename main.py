@@ -2294,6 +2294,29 @@ class DownloadWorker:
         return self.api.get_illust_detail_ajax(iid)
 
     # ---------- Illust ----------
+    TYPE_DIRS = {
+        'illust': 'Illust',
+        'manga': 'manga',
+        'ugoira': 'ugoira',
+        'novel': 'novel',
+    }
+
+    def _type_dir(self, kind):
+        """Return (and create) the per-type download subfolder."""
+        name = self.TYPE_DIRS.get(kind, 'Illust')
+        d = self.download_dir / name
+        if kind == 'novel' and not d.exists():
+            # 兼容 1.3.3 及以前的小说目录名 novels/ → novel/
+            legacy = self.download_dir / 'novels'
+            if legacy.is_dir():
+                try:
+                    legacy.rename(d)
+                    write_log(f"novel dir migrated: {legacy} -> {d}", 'info')
+                except OSError:
+                    pass
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
     def _process_illust(self, iid, cached_meta=None):
         self._update_item_status(iid, status='processing',
                                  stage='fetching', progress=0, title='',
@@ -2326,7 +2349,7 @@ class DownloadWorker:
 
         self._update_item_status(iid, title=title,
                                  stage='preparing', progress=0,
-                                 task_progress=5)
+                                 task_progress=0)
 
         # Build tags with priority
         tag_names = [x.get('name', '') for x in tags]
@@ -2418,6 +2441,9 @@ class DownloadWorker:
         # Download each page
         saved = []
         total = len(urls_list)
+        # 按作品类型分目录：插画 → Illust，漫画 → manga
+        kind = 'manga' if info.get('type') == 'manga' else 'illust'
+        out_dir = self._type_dir(kind)
         template = self.config.get('download.filename_template', '')
         for idx, u in enumerate(urls_list):
             base = u.split('?')[0]
@@ -2431,45 +2457,44 @@ class DownloadWorker:
                 template, iid, idx + 1, title, author, local_date, ext)
             if templated:
                 fname = templated
-            sp = self.download_dir / fname
+            sp = out_dir / fname
             if sp.exists() and not self.config.get('download.overwrite_existing', False):
                 write_log(t('file_exists', path=str(sp)), 'info')
                 saved.append(sp)
+                done_pct = int((idx + 1) / total * 100)
                 self._update_item_status(
-                    iid, stage='downloading', progress=100,
-                    task_progress=int(5 + (idx + 1) / total * 80))
+                    iid, stage='downloading', progress=done_pct,
+                    task_progress=done_pct)
                 continue
 
             write_log(t('downloading', url=u, path=str(sp)), 'info')
-            base_pct = 5 + idx / total * 80
-            span_pct = 80 / total
+            start_pct = int(idx / total * 100)
             self._update_item_status(
-                iid, stage='downloading', progress=0,
-                task_progress=int(base_pct))
+                iid, stage='downloading', progress=start_pct,
+                task_progress=start_pct)
             last_pct = [-1]
 
-            def _on_bytes(done, size, _iid=iid, _base=base_pct,
-                          _span=span_pct, _last=last_pct):
-                # Item progress = downloaded bytes / total bytes of the
-                # CURRENT file (0..100%). task_progress keeps the whole
-                # artwork's overall share so the summary bar is monotonic.
-                # 单项百分比=当前文件已下载字节/总字节；task_progress 供摘要条。
-                if not size:
+            def _on_bytes(done, size, _iid=iid, _idx=idx, _total=total,
+                          _last=last_pct):
+                # Item progress is artwork-level: pages already finished
+                # plus the current page's byte fraction. 作品级百分比：
+                # 已完成页数 + 当前页字节占比，多页作品不再每页 0-100 重复。
+                if not size or _total <= 0:
                     return
-                file_pct = min(100, int(done / size * 100))
-                if file_pct <= _last[0]:
+                pct = min(99, int((_idx + done / size) / _total * 100))
+                if pct <= _last[0]:
                     return
-                _last[0] = file_pct
+                _last[0] = pct
                 self._update_item_status(
                     _iid, stage='downloading',
-                    progress=file_pct,
-                    task_progress=min(85, int(_base + _span * (done / size))))
+                    progress=pct, task_progress=pct)
 
             if self.api.download_image(u, sp, progress_cb=_on_bytes):
                 write_log(t('download_done', path=str(sp)), 'info')
+                done_pct = int((idx + 1) / total * 100)
                 self._update_item_status(
-                    iid, stage='writing_meta', progress=100,
-                    task_progress=int(5 + (idx + 1) / total * 80))
+                    iid, stage='writing_meta', progress=done_pct,
+                    task_progress=done_pct)
                 ok, _ = self.exiftool.write_metadata(
                     sp, metadata, export_json=False)
                 if ok:
@@ -2478,7 +2503,7 @@ class DownloadWorker:
                     write_log(t('metadata_failed', path=str(sp)), 'warn')
                     self._update_item_status(
                         iid, status='failed', stage='metadata',
-                        progress=100, error='metadata_failed')
+                        progress=done_pct, error='metadata_failed')
                     return False, iid, sp, metadata
             else:
                 self._update_item_status(
@@ -2517,7 +2542,7 @@ class DownloadWorker:
         Returns (ok, iid, saved_path, metadata)
         """
         self._update_item_status(iid, stage='ugoira_meta',
-                                 progress=0, task_progress=10)
+                                 progress=0, task_progress=0)
 
         meta = self.api.get_ugoira_metadata(iid)
         if not meta:
@@ -2543,8 +2568,7 @@ class DownloadWorker:
         if fmt not in ('gif', 'apng', 'webp'):
             fmt = 'gif'
         ext_map = {'gif': '.gif', 'apng': '.png', 'webp': '.webp'}
-        ugoira_dir = self.download_dir / "ugoira"
-        ugoira_dir.mkdir(parents=True, exist_ok=True)
+        ugoira_dir = self._type_dir('ugoira')
         ext = ext_map[fmt]
         ugoira_name = self._render_filename(
             self.config.get('download.filename_template', ''),
@@ -2565,23 +2589,21 @@ class DownloadWorker:
             zip_path = tmp / f"{iid}.zip"
 
             self._update_item_status(iid, stage='ugoira_download',
-                                     progress=0, task_progress=20)
+                                     progress=0, task_progress=0)
             last_pct = [-1]
 
             def _on_zip(done, size, _iid=iid, _last=last_pct):
-                # Item progress = downloaded bytes / total bytes of the zip
-                # (0..100%); task_progress keeps the overall task share.
-                # 单项百分比=zip 已下载字节/总字节；task_progress 供摘要条。
+                # Artwork-level progress: the zip download takes the first
+                # 80% of the task. 作品级百分比：zip 下载占前 80%。
                 if not size:
                     return
-                file_pct = min(100, int(done / size * 100))
-                if file_pct <= _last[0]:
+                pct = min(80, int(done / size * 80))
+                if pct <= _last[0]:
                     return
-                _last[0] = file_pct
+                _last[0] = pct
                 self._update_item_status(
                     _iid, stage='ugoira_download',
-                    progress=file_pct,
-                    task_progress=min(35, int(20 + 15 * done / size)))
+                    progress=pct, task_progress=pct)
 
             if not self.api.download_image(zip_url, zip_path,
                                            progress_cb=_on_zip):
@@ -2591,7 +2613,7 @@ class DownloadWorker:
                 return False, iid, None, metadata
 
             self._update_item_status(iid, stage='ugoira_unzip',
-                                     progress=100, task_progress=35)
+                                     progress=85, task_progress=85)
             try:
                 with zipfile.ZipFile(zip_path) as zf:
                     zf.extractall(tmp)
@@ -2603,7 +2625,7 @@ class DownloadWorker:
                 return False, iid, None, metadata
 
             self._update_item_status(iid, stage='ugoira_compose',
-                                     progress=100, task_progress=50)
+                                     progress=85, task_progress=85)
             try:
                 durations, images = [], []
                 total = len(frames)
@@ -2625,10 +2647,10 @@ class DownloadWorker:
                     images.append(img.copy())
                     durations.append(max(20, delay))
                     if total <= 20 or idx % 5 == 0 or idx == total - 1:
+                        pct = int(85 + (idx + 1) / total * 15)
                         self._update_item_status(
                             iid, stage='ugoira_compose',
-                            progress=100,
-                            task_progress=int(50 + (idx + 1) / total * 35))
+                            progress=pct, task_progress=pct)
 
                 if not images:
                     write_log(f"ugoira {iid}: no frames loaded", 'warn')
@@ -2661,7 +2683,7 @@ class DownloadWorker:
                 return False, iid, None, metadata
 
         self._update_item_status(iid, stage='writing_meta',
-                                 progress=100, task_progress=90)
+                                 progress=100, task_progress=100)
         ok, _ = self.exiftool.write_metadata(out_path, metadata,
                                              export_json=False)
         if not ok:
@@ -2744,8 +2766,7 @@ class DownloadWorker:
         self._update_item_status(nid, stage='writing', progress=60)
 
         safe_title = re.sub(r'[\\/:*?"<>|]', '_', title)[:80]
-        work_dir = self.download_dir / "novels"
-        work_dir.mkdir(exist_ok=True)
+        work_dir = self._type_dir('novel')
         novel_name = self._render_filename(
             self.config.get('download.filename_template', ''),
             nid, 1, title, author, local_date, '.md')

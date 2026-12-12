@@ -217,10 +217,11 @@ In any result list:
 Switch to the "Download" tab:
 
 - **Progress summary**: percentage + remaining count + progress bar + failed count + status
-- **Item list**: PID, title, status and progress per item (collapsible); each item's percentage follows "downloaded bytes / total bytes" of the current file (restarts at 0 when switching files), while the summary bar follows the overall task progress; the list shows every task sorted as failed → downloading → done → not started
+- **Item list**: PID, title, status and progress per item (collapsible); each item's percentage is **artwork-level**, running from 0% to 100% (multi-page illustrations advance by completed pages plus the current page's bytes, ugoira by download / unzip / compose, novels by fetch / write steps); the summary bar follows the overall task progress; the list shows every task sorted as failed → downloading → done → not started
 - **Thread count**: `0` means auto (half of the logical CPU count); a manual value is capped at the logical CPU count. If the value exceeds the current machine's logical CPU count after switching devices, it is clamped and written back at startup
 - **Ugoira format**: GIF / APNG / WebP
 - **Filename template** (Settings → Download): auto-rename with `{pid}` / `{page}` / `{title}` / `{author}` / `{publish_time}`; leave empty to keep the original filename
+- **Per-type folders**: files are stored under `Illust/` (illustrations), `manga/` (manga), `ugoira/` (animations) and `novel/` (novels) inside the download directory; the legacy `novels/` folder is renamed to `novel/` the first time a novel is downloaded
 - **Actions**: clear queue, stop
 
 **`+` button bottom-right**: opens the "Add Task" modal:
@@ -232,7 +233,7 @@ Switch to the "Download" tab:
 
 The Settings tab is split into four sections (matching `[download]` / `[api]` / `[preferences]` / `[network]` in `config.toml`):
 
-- **Download**: directory, worker count (`0` = auto, half of logical CPUs, capped at the logical CPU count), download delay, max retries, metadata cache, overwrite existing files, ugoira export format (GIF / APNG / WebP), filename template (`{pid}` / `{page}` (1-based) / `{title}` / `{author}` / `{publish_time}`, empty keeps the original name)
+- **Download**: directory (files go into `Illust/` / `manga/` / `ugoira/` / `novel/` subfolders), worker count (`0` = auto, half of logical CPUs, capped at the logical CPU count), download delay, max retries, metadata cache, overwrite existing files, ugoira export format (GIF / APNG / WebP), filename template (`{pid}` / `{page}` (1-based) / `{title}` / `{author}` / `{publish_time}`, empty keeps the original name)
 - **API**: request delay, parallel requests, default result count, Web Ajax mode (auto / disabled)
 - **Preferences**: UI language (auto / 简体中文 / English), theme (dark / light)
 - **Network**: proxy (socks5 / socks4 / http), start port
