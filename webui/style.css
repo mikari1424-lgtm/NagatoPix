@@ -798,6 +798,9 @@ tr.selected .row-checkbox {
     line-height: 1.5;
     max-height: 120px; overflow-y: auto;
 }
+.udetail-card-footer { margin-bottom: 8px; }
+.udetail-card-footer .search-pane-tabs { margin-top: 0; margin-bottom: 0; }
+.udetail-card-footer .cloud-section { margin-top: 0; }
 .follow-btn {
     background: var(--accent-bg);
     color: white;
@@ -861,6 +864,25 @@ tr.selected .row-checkbox {
     border-color: var(--accent);
 }
 .tag-chip .count { color: var(--text-quaternary); margin-left: 4px; font-size: 10px; }
+
+/* 云按钮：有生效筛选项时高亮，并显示已选数量 */
+.search-tag-toggle.active,
+.cloud-toggle-btn.active,
+.cloud-header.active { color: var(--accent); }
+.cloud-filter-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    margin-left: 4px;
+    border-radius: 8px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 10px;
+    line-height: 1;
+}
 
 /* ============ Search advanced body ============ */
 .search-advanced-body {
@@ -1199,6 +1221,9 @@ tr.selected .row-checkbox {
     padding: 0;
 }
 .account-panel h3 { padding: 0 0 12px; }
+.account-list-pane { display: none; }
+.account-list-pane.active { display: block; }
+.account-list-close { margin-left: auto; align-self: center; }
 .account-card {
     display: flex;
     gap: 20px;
@@ -1635,16 +1660,6 @@ body.has-user-bg .panel.results-panel th {
     display: block;
 }
 .following-avatar { width: 36px; height: 36px; }
-
-.account-stat.clickable {
-    cursor: pointer;
-    padding: 6px 10px;
-    border-radius: 6px;
-    transition: background 0.12s;
-}
-.account-stat.clickable:hover {
-    background: var(--bg-hover);
-}
 
 .user-link {
     color: var(--accent);

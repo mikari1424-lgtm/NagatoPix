@@ -274,6 +274,10 @@ function applyRouteFromHash() {
     else if (route === "ranking") onRouteRanking(params);
     else if (route === "search") onRouteSearch(params);
     else if (route === "users") onRouteUsers(uid);
+    else if (route === "accounts") {
+        loadAccount(false);
+        loadAccountLists();
+    }
 }
 
 window.addEventListener("hashchange", applyRouteFromHash);
@@ -424,7 +428,7 @@ function handleMessage(msg) {
             handleUserDetailPhase(msg);
             break;
         case "user_detail_result":
-            renderUserDetail(msg.user, msg.items);
+            renderUserDetail(msg.user, msg.items, msg.novel_items);
             break;
 
         case "follow_user_result":
@@ -442,6 +446,10 @@ function handleMessage(msg) {
                     "success",
                 );
             }
+            break;
+
+        case "bookmark_result":
+            handleBookmarkResult(msg);
             break;
 
         case "rate_limited":
@@ -465,10 +473,17 @@ function handleMessage(msg) {
             break;
 
         // Account
-        case "account_result":
+        case "account_result": {
             currentAccountProfile = msg.profile || {};
-            renderAccount(msg.profile);
+            if (Array.isArray(msg.bookmarks)) {
+                currentAccountProfile.bookmarks = msg.bookmarks;
+                if (msg.bookmarks.length) {
+                    renderBookmarksList(msg.bookmarks);
+                }
+            }
+            renderAccount(currentAccountProfile);
             break;
+        }
         case "account_list":
             currentAccounts = msg.accounts || [];
             renderAccountList(msg.accounts, msg.current_index);
@@ -1731,7 +1746,7 @@ function onHotTagClick(evt, el) {
     doSearchFromTopbar();
 }
 
-function toggleTagCloud(cloudId, btn) {
+function toggleTagCloud(cloudId, btn, siblingCloudId) {
     const wrap = document.getElementById(cloudId + "-wrap");
     if (!wrap) return;
     const isOpen = wrap.style.display !== "none";
@@ -1739,8 +1754,37 @@ function toggleTagCloud(cloudId, btn) {
         wrap.style.display = "none";
         if (btn) btn.classList.remove("expanded");
     } else {
+        // 同一页多个云互斥：展开一个时收起另一个
+        if (siblingCloudId) {
+            const sw = document.getElementById(siblingCloudId + "-wrap");
+            if (sw) sw.style.display = "none";
+            const sb = document.querySelector(
+                `[data-cloud="${siblingCloudId}"]`,
+            );
+            if (sb) sb.classList.remove("expanded");
+        }
         wrap.style.display = "";
         if (btn) btn.classList.add("expanded");
+    }
+}
+
+// 云按钮高亮：有生效的筛选项时，按钮显示 accent 色与数量徽标
+function updateCloudButtonState(cloudId) {
+    const btn = document.querySelector(`[data-cloud="${cloudId}"]`);
+    if (!btn) return;
+    const set = filterSets[cloudId];
+    const n = set ? set.size : 0;
+    btn.classList.toggle("active", n > 0);
+    let badge = btn.querySelector(".cloud-filter-badge");
+    if (n > 0) {
+        if (!badge) {
+            badge = document.createElement("span");
+            badge.className = "cloud-filter-badge";
+            btn.appendChild(badge);
+        }
+        badge.textContent = String(n);
+    } else if (badge) {
+        badge.remove();
     }
 }
 
@@ -2098,15 +2142,18 @@ function buildTagCloud(containerId, items, callbackName, field = "tags") {
     const sorted = Object.entries(freq)
         .sort((a, b) => b[1] - a[1])
         .slice(0, 50);
+    const picked = filterSets[containerId];
     container.innerHTML = sorted
         .map(
             ([tag, count]) =>
-                `<span class="tag-chip" data-tag="${escapeHtml(tag)}"
+                `<span class="tag-chip${picked && picked.has(tag) ? " active" : ""}"
+            data-tag="${escapeHtml(tag)}"
             onclick="tagChipClick(this, '${containerId}', '${callbackName}')">
             ${escapeHtml(tag)}<span class="count">${count}</span>
         </span>`,
         )
         .join("");
+    updateCloudButtonState(containerId);
 }
 
 function tagChipClick(el, cloudId, callbackName) {
@@ -2124,6 +2171,7 @@ function tagChipClick(el, cloudId, callbackName) {
     else if (callbackName === "applyUserDetailFilter") applyUserDetailFilter();
     else if (callbackName === "applyFollowFilter") applyFollowFilter();
     else if (callbackName === "applyRecommendFilter") applyRecommendFilter();
+    updateCloudButtonState(cloudId);
 }
 
 function toggleCloud(sectionId) {
@@ -2371,6 +2419,9 @@ function submitAdvancedRecommend() {
 }
 
 // ============ User detail ============
+let userDetailNovelRequested = false;
+let pendingUserDetailPane = null;
+
 function switchUserDetailPane(pane) {
     if (pane !== "illust" && pane !== "novel") return;
     userDetailActivePane = pane;
@@ -2386,6 +2437,13 @@ function switchUserDetailPane(pane) {
     document
         .getElementById(`user-detail-pane-${pane}`)
         ?.classList.add("active");
+    // 小说作品缺失时按需补拉一次（例如从旧缓存恢复的用户详情）
+    if (pane === "novel" && userDetailUid && !userDetailNovelAll.length
+        && !userDetailNovelRequested) {
+        userDetailNovelRequested = true;
+        pendingUserDetailPane = "novel";
+        send({ cmd: "user_detail", uid: userDetailUid });
+    }
 }
 
 function renderUserDetail(user, items, novelItems) {
@@ -2399,6 +2457,7 @@ function renderUserDetail(user, items, novelItems) {
         return;
     }
     userDetailUid = user.id;
+    userDetailNovelRequested = true;
     renderUserHeaderOnly(user);
     setEl("udetail-uid", (el) => (el.value = user.id));
 
@@ -2406,6 +2465,9 @@ function renderUserDetail(user, items, novelItems) {
     userDetailItems = userDetailAllItems.slice();
     userDetailNovelAll = novelItems || [];
     userDetailNovel = userDetailNovelAll.slice();
+    if (filterSets["udetail-tag-cloud"]) {
+        filterSets["udetail-tag-cloud"].clear();
+    }
 
     buildTagCloud(
         "udetail-tag-cloud",
@@ -2414,7 +2476,9 @@ function renderUserDetail(user, items, novelItems) {
     );
     renderTable("user-detail-list", userDetailItems);
     renderTable("user-detail-novel-list", userDetailNovel);
-    switchUserDetailPane("illust");
+    const pane = pendingUserDetailPane || "illust";
+    pendingUserDetailPane = null;
+    switchUserDetailPane(pane);
     scheduleUiStateSave();
 }
 
@@ -2533,6 +2597,25 @@ function buildUserCardHtml(user) {
                 </div>
                 <div class="user-meta">${metaParts.join("")}</div>
                 ${commentHtml}
+            </div>
+        </div>
+        <div class="udetail-card-footer">
+            <div class="search-pane-tabs" id="udetail-pane-tabs">
+                <button class="search-pane-tab active" type="button" id="udetail-pane-tab-illust"
+                    onclick="switchUserDetailPane('illust')"
+                    data-i18n="search_pane_illust">${t("search_pane_illust")}</button>
+                <button class="search-pane-tab" type="button" id="udetail-pane-tab-novel"
+                    onclick="switchUserDetailPane('novel')"
+                    data-i18n="search_pane_novel">${t("search_pane_novel")}</button>
+            </div>
+            <div class="cloud-section collapsed" id="cloud-udetail">
+                <div class="cloud-header" data-cloud="udetail-tag-cloud" onclick="toggleCloud('cloud-udetail')">
+                    <span data-i18n="label_tag_cloud">${t("label_tag_cloud")}</span>
+                    <span class="cloud-toggle">
+                        <img class="expand-icon" src="/ui_icons/expand.svg" alt="">
+                    </span>
+                </div>
+                <div class="tag-cloud" id="udetail-tag-cloud"></div>
             </div>
         </div>`;
 }
@@ -3107,6 +3190,44 @@ function toggleIllustBookmark() {
     });
 }
 
+function updateBookmarkState(id, marked) {
+    const key = String(id);
+    if (ivState && Array.isArray(ivState.items)) {
+        ivState.items.forEach((it) => {
+            if (it && String(it.id) === key) it.is_bookmarked = marked;
+        });
+        const cur = ivState.items[ivState.idx];
+        if (cur) renderIvActions(cur);
+    }
+    const seen = new Set();
+    Object.values(tableItemGetters).forEach((fn) => {
+        let arr = null;
+        try {
+            arr = fn();
+        } catch (e) {
+            return;
+        }
+        if (!Array.isArray(arr) || seen.has(arr)) return;
+        seen.add(arr);
+        arr.forEach((it) => {
+            if (it && String(it.id) === key) it.is_bookmarked = marked;
+        });
+    });
+}
+
+function handleBookmarkResult(msg) {
+    if (!msg.success) {
+        toast(t("toast_bookmark_failed", msg.msg || ""), "error");
+        return;
+    }
+    const marked = msg.action === "add";
+    updateBookmarkState(msg.id, marked);
+    toast(
+        marked ? t("toast_bookmark_added") : t("toast_bookmark_removed"),
+        "success",
+    );
+}
+
 function downloadCurrentIllust() {
     const it = ivState.items?.[ivState.idx];
     if (!it) return;
@@ -3405,13 +3526,38 @@ function addBookmarkUrls() {
 
 // ============ Account ============
 function loadAccount(forceRefresh) {
-    setEl(
-        "account-header",
-        (el) =>
-            (el.innerHTML = `<div class="loading"><div class="spinner"></div>${t("loading_account")}</div>`),
-    );
+    if (!forceRefresh && currentAccountProfile) {
+        // 已有资料时先渲染，避免进入账户页时先闪 loading
+        renderAccount(currentAccountProfile);
+    } else {
+        setEl(
+            "account-header",
+            (el) =>
+                (el.innerHTML = `<div class="loading"><div class="spinner"></div>${t("loading_account")}</div>`),
+        );
+    }
     send({ cmd: forceRefresh ? "refresh_account" : "get_account" });
     send({ cmd: "list_accounts" });
+}
+
+function loadAccountLists() {
+    // 进入账户页自动加载：关注列表默认展示，收藏列表后台拉取
+    if (!followingItems.length) {
+        loadFollowing();
+    } else {
+        showAccountList("following");
+    }
+    const bm =
+        currentAccountProfile && currentAccountProfile.bookmarks
+            ? currentAccountProfile.bookmarks
+            : [];
+    if (!bm.length) {
+        const list = document.getElementById("account-bookmarks");
+        if (list) {
+            list.innerHTML = `<div class="loading"><div class="spinner"></div>${t("loading_bookmarks")}</div>`;
+            send({ cmd: "load_bookmarks" });
+        }
+    }
 }
 
 function renderAccount(profile) {
@@ -3484,15 +3630,11 @@ function renderAccount(profile) {
                         <span class="num">${formatNum(profile.total_illusts || 0)}</span>
                         <span class="lbl">${t("meta_illusts")}</span>
                     </div>
-                    <div class="account-stat clickable"
-                         onclick="loadFollowing()"
-                         title="${t("account_click_load_following")}">
+                    <div class="account-stat">
                         <span class="num">${formatNum(profile.total_follow_users || 0)}</span>
                         <span class="lbl">${t("meta_following")}</span>
                     </div>
-                    <div class="account-stat clickable"
-                         onclick="loadBookmarks()"
-                         title="${t("account_click_load_bookmarks")}">
+                    <div class="account-stat">
                         <span class="num">${formatNum(profile.total_illust_bookmarks_public || 0)}</span>
                         <span class="lbl">${t("account_bookmarks_short")}</span>
                     </div>
@@ -3555,32 +3697,50 @@ function renderBookmarksList(items) {
     renderTable("account-bookmarks", items, { selectable: false });
 }
 
-function loadFollowing() {
-    const panel = document.getElementById("following-panel");
-    const list = document.getElementById("following-list");
-    if (!panel || !list) return;
+function showAccountList(tab) {
+    const panel = document.getElementById("account-lists-panel");
+    if (!panel) return;
     panel.style.display = "";
+    document
+        .querySelectorAll("#account-list-tabs .search-pane-tab")
+        .forEach((b) => b.classList.remove("active"));
+    document
+        .querySelectorAll("#account-lists-panel .account-list-pane")
+        .forEach((p) => p.classList.remove("active"));
+    document
+        .getElementById(`account-list-tab-${tab}`)
+        ?.classList.add("active");
+    document
+        .getElementById(`account-list-${tab}-pane`)
+        ?.classList.add("active");
+}
+
+function switchAccountListTab(tab) {
+    if (tab !== "following" && tab !== "bookmarks") return;
+    // 切换标签页即刷新对应列表
+    if (tab === "following") loadFollowing();
+    else loadBookmarks();
+}
+
+function hideAccountLists() {
+    const p = document.getElementById("account-lists-panel");
+    if (p) p.style.display = "none";
+}
+
+function loadFollowing() {
+    const list = document.getElementById("following-list");
+    if (!list) return;
+    showAccountList("following");
     list.innerHTML = `<div class="loading"><div class="spinner"></div>${t("loading_following")}</div>`;
     send({ cmd: "load_following" });
 }
 
-function hideFollowing() {
-    const p = document.getElementById("following-panel");
-    if (p) p.style.display = "none";
-}
-
 function loadBookmarks() {
-    const panel = document.getElementById("bookmarks-panel");
     const list = document.getElementById("account-bookmarks");
-    if (!panel || !list) return;
-    panel.style.display = "";
+    if (!list) return;
+    showAccountList("bookmarks");
     list.innerHTML = `<div class="loading"><div class="spinner"></div>${t("loading_bookmarks")}</div>`;
     send({ cmd: "load_bookmarks" });
-}
-
-function hideBookmarks() {
-    const p = document.getElementById("bookmarks-panel");
-    if (p) p.style.display = "none";
 }
 
 function switchAccount(index) {

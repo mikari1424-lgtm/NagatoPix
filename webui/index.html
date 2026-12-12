@@ -91,7 +91,8 @@
                     <button class="secondary" onclick="openAdvancedRecommend()" data-i18n="rec_advanced"></button>
                 </div>
                 <div class="cloud-toggles">
-                    <button class="cloud-toggle-btn" type="button" onclick="toggleTagCloud('recommend-tags', this)">
+                    <button class="cloud-toggle-btn" type="button" data-cloud="recommend-tag-cloud"
+                        onclick="toggleTagCloud('recommend-tags', this)">
                         <img class="expand-arrow" src="/ui_icons/expand.svg" alt="">
                         <span data-i18n="label_tag_cloud"></span>
                     </button>
@@ -124,11 +125,13 @@
                     <span id="follow-page-info" style="color:#808590; font-size:12px"></span>
                 </div>
                 <div class="cloud-toggles">
-                    <button class="cloud-toggle-btn" type="button" onclick="toggleTagCloud('follow-tags', this)">
+                    <button class="cloud-toggle-btn" type="button" data-cloud="follow-tag-cloud"
+                        onclick="toggleTagCloud('follow-tags', this, 'follow-authors')">
                         <img class="expand-arrow" src="/ui_icons/expand.svg" alt="">
                         <span data-i18n="label_tag_cloud"></span>
                     </button>
-                    <button class="cloud-toggle-btn" type="button" onclick="toggleTagCloud('follow-authors', this)">
+                    <button class="cloud-toggle-btn" type="button" data-cloud="follow-author-cloud"
+                        onclick="toggleTagCloud('follow-authors', this, 'follow-tags')">
                         <img class="expand-arrow" src="/ui_icons/expand.svg" alt="">
                         <span data-i18n="label_author_cloud"></span>
                     </button>
@@ -171,7 +174,8 @@
                     <span class="status-text" id="ranking-status"></span>
                 </div>
                 <div class="cloud-toggles">
-                    <button class="cloud-toggle-btn" type="button" onclick="toggleTagCloud('ranking-tags', this)">
+                    <button class="cloud-toggle-btn" type="button" data-cloud="ranking-tag-cloud"
+                        onclick="toggleTagCloud('ranking-tags', this)">
                         <img class="expand-arrow" src="/ui_icons/expand.svg" alt="">
                         <span data-i18n="label_tag_cloud"></span>
                     </button>
@@ -205,7 +209,8 @@
                         <img class="expand-arrow" src="/ui_icons/expand.svg" alt="">
                         <span data-i18n="search_hot_tags"></span>
                     </button>
-                    <button class="search-tag-toggle" type="button" onclick="toggleSearchTagCloud('all', this)">
+                    <button class="search-tag-toggle" type="button" data-cloud="search-tag-all-cloud"
+                        onclick="toggleSearchTagCloud('all', this)">
                         <img class="expand-arrow" src="/ui_icons/expand.svg" alt="">
                         <span data-i18n="search_all_tags"></span>
                     </button>
@@ -236,21 +241,6 @@
                     <span class="status-text" id="udetail-status"></span>
                 </div>
                 <div id="udetail-header" style="margin-top:8px"></div>
-                <div class="search-pane-tabs" id="udetail-pane-tabs">
-                    <button class="search-pane-tab active" type="button" id="udetail-pane-tab-illust"
-                        onclick="switchUserDetailPane('illust')" data-i18n="search_pane_illust"></button>
-                    <button class="search-pane-tab" type="button" id="udetail-pane-tab-novel"
-                        onclick="switchUserDetailPane('novel')" data-i18n="search_pane_novel"></button>
-                </div>
-                <div class="cloud-section collapsed" id="cloud-udetail">
-                    <div class="cloud-header" onclick="toggleCloud('cloud-udetail')">
-                        <span data-i18n="label_tag_cloud"></span>
-                        <span class="cloud-toggle">
-                            <img class="expand-icon" src="/ui_icons/expand.svg" alt="">
-                        </span>
-                    </div>
-                    <div class="tag-cloud" id="udetail-tag-cloud"></div>
-                </div>
             </div>
             <div class="panel results-panel search-result-pane active" id="user-detail-pane-illust">
                 <div id="user-detail-list"></div>
@@ -341,20 +331,21 @@
                 <div id="account-list"></div>
             </div>
 
-            <div class="panel" id="following-panel" style="display:none">
-                <div class="row" style="justify-content:space-between; align-items:center">
-                    <h3 data-i18n="account_following"></h3>
-                    <button class="secondary" onclick="hideFollowing()" data-i18n="btn_close"></button>
+            <div class="panel results-panel" id="account-lists-panel" style="display:none">
+                <div class="search-pane-tabs" id="account-list-tabs">
+                    <button class="search-pane-tab active" type="button" id="account-list-tab-following"
+                        onclick="switchAccountListTab('following')" data-i18n="account_following"></button>
+                    <button class="search-pane-tab" type="button" id="account-list-tab-bookmarks"
+                        onclick="switchAccountListTab('bookmarks')" data-i18n="account_bookmarks"></button>
+                    <button class="secondary account-list-close" type="button" onclick="hideAccountLists()"
+                        data-i18n="btn_close"></button>
                 </div>
-                <div id="following-list"></div>
-            </div>
-
-            <div class="panel" id="bookmarks-panel" style="display:none">
-                <div class="row" style="justify-content:space-between; align-items:center">
-                    <h3 data-i18n="account_bookmarks"></h3>
-                    <button class="secondary" onclick="hideBookmarks()" data-i18n="btn_close"></button>
+                <div class="account-list-pane active" id="account-list-following-pane">
+                    <div id="following-list"></div>
                 </div>
-                <div id="account-bookmarks"></div>
+                <div class="account-list-pane" id="account-list-bookmarks-pane">
+                    <div id="account-bookmarks"></div>
+                </div>
             </div>
         </section>
 

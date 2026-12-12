@@ -4003,6 +4003,47 @@ async def handle_command(bridge, cmd, ws):
             await ws.send_str(json.dumps(
                 {'type': 'error', 'msg': f'Follow failed: {e}'}))
 
+    # ---------- Bookmark (write) ----------
+    elif c == 'bookmark_toggle':
+        try:
+            iid = int(cmd.get('id') or 0)
+        except (TypeError, ValueError):
+            iid = 0
+        action = cmd.get('action', 'add')
+        loop = asyncio.get_event_loop()
+
+        def do_bookmark():
+            api = make_api(bridge)
+            api.ensure_login()
+            if action == 'delete':
+                res = api._call_with_retry(
+                    api.api.illust_bookmark_delete, iid)
+            else:
+                res = api._call_with_retry(
+                    api.api.illust_bookmark_add, iid, restrict='public')
+            if isinstance(res, dict) and res.get('error'):
+                raise RuntimeError(str(res['error']))
+            return True
+
+        if not iid:
+            await ws.send_str(json.dumps({
+                'type': 'bookmark_result', 'id': 0,
+                'action': action, 'success': False,
+                'msg': 'invalid id'}))
+            return
+        try:
+            await loop.run_in_executor(None, do_bookmark)
+            await ws.send_str(json.dumps({
+                'type': 'bookmark_result', 'id': iid,
+                'action': action, 'success': True},
+                ensure_ascii=False))
+        except Exception as e:
+            write_log(f"bookmark {action} {iid} failed: {e}", 'warn')
+            await ws.send_str(json.dumps({
+                'type': 'bookmark_result', 'id': iid,
+                'action': action, 'success': False,
+                'msg': str(e)}, ensure_ascii=False))
+
     # ---------- Recommend ----------
     elif c == 'recommend':
         mode = cmd.get('mode', 'auto')
@@ -4393,7 +4434,19 @@ async def handle_command(bridge, cmd, ws):
             results = []
             max_bookmark_id = None
             delay = float(bridge.config.get('api.request_delay', 0.3))
-            for _ in range(10):
+            # 上限按账户公开收藏数自动计算（每页 30 条），未知时回退 10 页
+            profile = bridge.accounts.get_current_profile() or {}
+            try:
+                total = int(profile.get('total_illust_bookmarks_public') or 0)
+            except (TypeError, ValueError):
+                total = 0
+            max_pages = 10
+            if total > 0:
+                max_pages = (total + 29) // 30
+            max_pages = min(max(max_pages, 1), 100)
+            write_log(f"load_bookmarks: total={total}, pages={max_pages}",
+                      'info')
+            for _ in range(max_pages):
                 try:
                     resp = api.get_user_bookmarks(
                         uid_self, restrict='public',
