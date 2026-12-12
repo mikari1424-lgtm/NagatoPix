@@ -454,9 +454,9 @@
     </main>
 
     <!-- ============ Illust Viewer Modal ============ -->
-    <div class="modal-overlay" id="illust-viewer-modal">
+    <div class="modal-overlay illust-viewer-overlay" id="illust-viewer-modal">
         <div class="modal-content illust-viewer-content">
-            <button class="modal-close" onclick="closeIllustViewer()">×</button>
+            <button class="iv-close" onclick="closeIllustViewer()" title="关闭">✕</button>
 
             <div class="illust-viewer-nav">
                 <button class="secondary" id="iv-prev" onclick="illustViewerPrev()" data-i18n="iv_prev"></button>
@@ -467,7 +467,8 @@
             <div class="illust-viewer-body">
                 <!-- Left: image + page navigation -->
                 <div class="illust-viewer-left">
-                    <div class="iv-image-wrap">
+                    <div class="iv-image-wrap" id="iv-image-wrap"
+                        onclick="openImageInNewTab()">
                         <img id="iv-image" class="iv-image" src="" alt="">
                     </div>
                     <div class="iv-page-nav" id="iv-page-nav">
@@ -515,6 +516,24 @@
                             <button type="button" onclick="copyIllustUrl()" data-i18n="share_copy_url"></button>
                             <button type="button" onclick="copyIllustDetail()" data-i18n="share_copy_detail"></button>
                         </div>
+                    </div>
+
+                    <div class="iv-comments">
+                        <div class="iv-comments-head">
+                            <span data-i18n="iv_comments"></span>
+                            <span class="iv-comments-count" id="iv-comments-count"></span>
+                        </div>
+                        <div class="iv-comment-list" id="iv-comment-list">
+                            <div class="empty-hint" data-i18n="loading_comments"></div>
+                        </div>
+                        <div class="iv-comment-form">
+                            <textarea id="iv-comment-input" rows="2" maxlength="140"
+                                data-i18n-placeholder="iv_comment_ph"></textarea>
+                            <button class="primary" id="iv-comment-send" onclick="submitComment()"
+                                data-i18n="iv_comment_send"></button>
+                        </div>
+                        <div class="iv-comment-hint" id="iv-comment-hint" data-i18n="iv_comment_closed"
+                            style="display:none"></div>
                     </div>
                 </div>
             </div>

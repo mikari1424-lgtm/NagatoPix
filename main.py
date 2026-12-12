@@ -46,7 +46,7 @@ except ModuleNotFoundError:  # Python < 3.11
 from i18n import t, meta, set_language
 
 
-VERSION = "1.3.4"
+VERSION = "1.4.0"
 
 
 # ============================================================
@@ -622,6 +622,15 @@ class AccountsManager:
             acct['phpsessid'] = value.strip()
             self.save()
 
+    def get_csrf_token(self) -> str:
+        return (self.get_current().get('csrf_token') or '').strip()
+
+    def set_csrf_token(self, value: str):
+        acct = self.get_current()
+        if acct:
+            acct['csrf_token'] = value.strip()
+            self.save()
+
     def get_current_profile(self) -> dict:
         return self.get_current().get('profile', {})
 
@@ -673,6 +682,7 @@ class AccountsManager:
                 'phpsessid': ps,
                 'phpsessid_preview':
                     (ps[:8] + '...' + ps[-6:]) if len(ps) > 20 else ps,
+                'csrf_token': acc.get('csrf_token', '') or '',
                 'is_current': i == self.data.get('current_index', 0),
             })
         return out
@@ -954,6 +964,7 @@ class WebAjaxClient:
         self.config = config
         self.accounts = accounts
         self.rate_limiter = rate_limiter
+        self._csrf = ""
 
     # ---------- Availability ----------
     def is_available(self) -> bool:
@@ -964,18 +975,29 @@ class WebAjaxClient:
     def lang_param(self) -> str:
         return 'zh' if self.config.effective_language() == 'zh-CN' else 'en'
 
+    def _cookie_header(self) -> str:
+        """PHPSESSID 字段可填纯值，也可填浏览器复制的完整 Cookie 串。"""
+        raw = (self.accounts.get_phpsessid() or '').strip()
+        if '=' in raw or ';' in raw:
+            return raw
+        return f"PHPSESSID={raw}"
+
     # ---------- Request ----------
     def _headers(self, referer: str) -> dict:
         lang = self.config.effective_language()
         accept_lang = ('zh-CN,zh;q=0.9,en;q=0.8' if lang == 'zh-CN'
                        else 'en-US,en;q=0.9,ja;q=0.8')
-        return {
+        h = {
             'User-Agent': self.UA,
             'Accept': 'application/json',
             'Accept-Language': accept_lang,
             'Referer': referer,
-            'Cookie': f"PHPSESSID={self.accounts.get_phpsessid()}",
+            'Cookie': self._cookie_header(),
         }
+        token = self.accounts.get_csrf_token()
+        if token:
+            h['X-CSRF-Token'] = token
+        return h
 
     def _get(self, path: str, params=None, referer: str = None) -> dict:
         if not self.is_available():
@@ -1061,6 +1083,157 @@ class WebAjaxClient:
             {'lang': self.lang_param()},
             referer=f"{self.WWW}/tags/{tag_enc}")
         return body if isinstance(body, dict) else {}
+
+    def illust_comments(self, iid: int, offset: int = 0,
+                        limit: int = 20) -> dict:
+        """Artwork comments via Web Ajax.
+
+        App API 的 illust_comments 端点已返回 404，改用 Web Ajax：
+        GET /ajax/illusts/comments/roots?illust_id=...&offset=...&limit=...
+        """
+        body = self._get(
+            "illusts/comments/roots",
+            {'illust_id': int(iid), 'offset': offset, 'limit': limit},
+            referer=f"{self.WWW}/artworks/{iid}")
+        return body if isinstance(body, dict) else {}
+
+    # ---------- Write (POST) ----------
+    def _csrf_token(self, referer: str, refresh: bool = False) -> str:
+        """从页面 HTML 提取 CSRF token（作品页失败时用首页兜底）。"""
+        if self._csrf and not refresh:
+            return self._csrf
+        self._csrf = ""
+        lang = self.config.effective_language()
+        accept_lang = ('zh-CN,zh;q=0.9,en;q=0.8' if lang == 'zh-CN'
+                       else 'en-US,en;q=0.9,ja;q=0.8')
+        headers = {
+            'User-Agent': self.UA,
+            'Accept': ('text/html,application/xhtml+xml,application/xml;q=0.9,'
+                       'image/avif,image/webp,*/*;q=0.8'),
+            'Accept-Language': accept_lang,
+            'Cache-Control': 'no-cache',
+            'Pragma': 'no-cache',
+            'Referer': self.WWW + '/',
+            'Upgrade-Insecure-Requests': '1',
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'same-origin',
+            'Sec-Fetch-User': '?1',
+            'sec-ch-ua': ('"Chromium";v="121", "Not(A:Brand";v="24", '
+                          '"Google Chrome";v="121"'),
+            'sec-ch-ua-mobile': '?0',
+            'sec-ch-ua-platform': '"Windows"',
+            'Cookie': self._cookie_header(),
+        }
+        patterns = [
+            r'name="csrf-token"\s+content="([^"]+)"',
+            r'content="([^"]+)"\s+name="csrf-token"',
+            r'"csrfToken"\s*:\s*"([^"]+)"',
+        ]
+        for url in (referer, self.WWW + '/'):
+            try:
+                r = requests.get(url, headers=headers, timeout=20)
+            except Exception as e:
+                write_log(f"Web Ajax csrf fetch failed [{url}]: {e}", 'warn')
+                continue
+            text = r.text or ''
+            # 优先用 HTML 解析器（属性顺序无关）
+            try:
+                meta = BeautifulSoup(text, 'html.parser').find(
+                    'meta', attrs={'name': 'csrf-token'})
+                if meta and meta.get('content'):
+                    self._csrf = meta['content']
+            except Exception:
+                pass
+            if not self._csrf:
+                for pat in patterns:
+                    m = re.search(pat, text)
+                    if m:
+                        self._csrf = m.group(1)
+                        break
+            if self._csrf:
+                write_log(
+                    f"Web Ajax csrf token acquired from {url}", 'info')
+                return self._csrf
+            write_log(
+                f"Web Ajax csrf not found on {url} "
+                f"(HTTP {r.status_code}, len={len(text)})", 'warn')
+            # 诊断：记录页面中 csrf 相关片段，便于定位 token 形式
+            pos = text.lower().find('csrf')
+            if pos >= 0:
+                snippet = text[max(0, pos - 100):pos + 180]
+                write_log(f"Web Ajax csrf snippet: {snippet!r}", 'info')
+        return self._csrf
+
+    def post_comment(self, iid: int, comment: str, author_id: int,
+                     parent_comment_id=None) -> Tuple[bool, str]:
+        """发送作品评论（RPC /rpc/post_comment.php）。
+
+        form: type=comment&illust_id=..&author_user_id=..&comment=..
+        返回 (ok, message)。
+        """
+        if not self.is_available():
+            return False, 'Web Ajax unavailable (PHPSESSID required)'
+        try:
+            author_id = int(author_id or 0)
+        except (TypeError, ValueError):
+            author_id = 0
+        if not author_id:
+            return False, 'author id unavailable'
+        referer = f"{self.WWW}/artworks/{iid}"
+        data = {
+            'type': 'comment',
+            'illust_id': int(iid),
+            'author_user_id': author_id,
+            'comment': comment,
+        }
+        if parent_comment_id:
+            data['parent_id'] = parent_comment_id
+
+        def _send(token: str = ''):
+            headers = self._headers(referer)
+            headers['Origin'] = self.WWW
+            headers['Content-Type'] = (
+                'application/x-www-form-urlencoded; charset=UTF-8')
+            if token:
+                headers['X-CSRF-Token'] = token
+            self.rate_limiter.wait_if_limited()
+            try:
+                r = requests.post(f"{self.WWW}/rpc/post_comment.php",
+                                  data=data, headers=headers, timeout=20)
+            except Exception as e:
+                return False, f'network: {e}'
+            if r.status_code == 429:
+                delay = float(self.config.get('api.rate_limit_wait', 150))
+                self.rate_limiter.set_limited(delay)
+                return False, 'rate limited'
+            if r.status_code != 200:
+                body_preview = (r.text or '')[:200].replace('\n', ' ')
+                write_log(
+                    f"post_comment HTTP {r.status_code}: {body_preview}",
+                    'warn')
+                return False, f'HTTP {r.status_code}'
+            try:
+                payload = r.json()
+            except Exception:
+                return False, 'non-JSON response'
+            if payload.get('error'):
+                return False, str(payload.get('message')
+                                  or payload.get('error'))
+            return True, ''
+
+        ok, msg = _send('')
+        if ok:
+            return True, ''
+        # 部分会话下 RPC 仍需 CSRF：403 时尝试带上 token 重试一次
+        if '403' in msg:
+            token = self._csrf_token(referer)
+            if token:
+                ok2, msg2 = _send(token)
+                if ok2:
+                    return True, ''
+                msg = msg2
+        return False, msg
 
     def search_novels(self, word, page=1, s_mode='s_tag_full',
                       order='date_d', lang=None):
@@ -3869,6 +4042,121 @@ async def handle_command(bridge, cmd, ws):
             'caption': caption, 'caption_parts': parts},
             ensure_ascii=False))
 
+    elif c == 'illust_comments':
+        iid = str(cmd.get('id', '') or '').strip()
+        self_uid = bridge.accounts.get_self_uid()
+        if not iid.isdigit():
+            await ws.send_str(json.dumps(
+                {'type': 'illust_comments', 'id': iid, 'comments': [],
+                 'self_uid': self_uid}))
+            return
+        loop = asyncio.get_event_loop()
+
+        def fetch_comments():
+            api = make_api(bridge)
+            # App API 的 illust_comments 端点已返回 404，优先 Web Ajax
+            if api.web_ajax and api.web_ajax.is_available():
+                body = api.web_ajax.illust_comments(int(iid))
+                if isinstance(body, dict) and body.get('comments') is not None:
+                    return body
+            api.ensure_login()
+            try:
+                resp = api._call_with_retry(
+                    api.api.illust_comments, int(iid))
+            except Exception:
+                resp = None
+            return resp if isinstance(resp, dict) else {}
+
+        try:
+            resp = await loop.run_in_executor(None, fetch_comments)
+        except Exception as e:
+            write_log(f"illust_comments {iid} failed: {e}", 'warn')
+            resp = {}
+        if isinstance(resp, dict) and resp.get('error'):
+            write_log(f"illust_comments {iid}: {resp.get('error')}", 'warn')
+
+        def norm_comment(c):
+            user = c.get('user') or {}
+            if user:
+                avatar = (user.get('profile_image_urls') or {}).get('medium', '')
+                parent = c.get('parent_comment') or {}
+                return {
+                    'id': c.get('id'),
+                    'comment': c.get('comment', '') or '',
+                    'user_id': user.get('id'),
+                    'user_name': user.get('name', '') or '',
+                    'user_account': user.get('account', '') or '',
+                    'avatar': avatar,
+                    'create_date': (c.get('create_date', '') or '')
+                    .replace('T', ' '),
+                    'parent_comment_id': (parent.get('id')
+                                          if isinstance(parent, dict) else None),
+                }
+            return {
+                'id': c.get('id'),
+                'comment': c.get('comment', '') or '',
+                'user_id': c.get('userId') or c.get('commentUserId'),
+                'user_name': c.get('userName', '') or '',
+                'user_account': c.get('pixivId', '') or '',
+                'avatar': c.get('img', '') or '',
+                'create_date': c.get('commentDate', '') or '',
+                'parent_comment_id': c.get('commentParentId'),
+            }
+
+        comments = [norm_comment(c)
+                    for c in (resp.get('comments') or [])
+                    if isinstance(c, dict)]
+        # Ajax 表情贴图评论只有 stampId、没有文本；暂不解析贴图资源，过滤掉
+        comments = [c for c in comments if (c.get('comment') or '').strip()]
+        await ws.send_str(json.dumps({
+            'type': 'illust_comments', 'id': iid,
+            'comments': comments,
+            'self_uid': self_uid,
+            'has_next': bool(resp.get('hasNext'))},
+            ensure_ascii=False))
+
+    elif c == 'post_comment':
+        iid = str(cmd.get('id', '') or '').strip()
+        comment = str(cmd.get('comment', '') or '').strip()
+        parent = cmd.get('parent_comment_id')
+        try:
+            author_id = int(cmd.get('author_id') or 0)
+        except (TypeError, ValueError):
+            author_id = 0
+        if not iid.isdigit() or not comment:
+            await ws.send_str(json.dumps(
+                {'type': 'comment_posted', 'id': iid,
+                 'success': False, 'msg': 'empty comment'},
+                ensure_ascii=False))
+            return
+        loop = asyncio.get_event_loop()
+
+        def do_post_comment():
+            api = make_api(bridge)
+            if not (api.web_ajax and api.web_ajax.is_available()):
+                raise RuntimeError(
+                    'Web Ajax unavailable (PHPSESSID required)')
+            aid = author_id
+            if not aid:
+                detail = api.get_illust_detail(int(iid)) or {}
+                aid = int((detail.get('user') or {}).get('id') or 0)
+            ok, msg = api.web_ajax.post_comment(
+                int(iid), comment, aid, parent_comment_id=parent)
+            if not ok:
+                raise RuntimeError(msg or 'comment failed')
+            return True
+
+        try:
+            await loop.run_in_executor(None, do_post_comment)
+            await ws.send_str(json.dumps({
+                'type': 'comment_posted', 'id': iid, 'success': True},
+                ensure_ascii=False))
+        except Exception as e:
+            write_log(f"post_comment {iid} failed: {e}", 'warn')
+            await ws.send_str(json.dumps({
+                'type': 'comment_posted', 'id': iid,
+                'success': False, 'msg': str(e)}, ensure_ascii=False))
+
     elif c == 'illust_detail':
         iid = str(cmd.get('id', '') or '').strip()
         if not iid.isdigit():
@@ -4364,7 +4652,10 @@ async def handle_command(bridge, cmd, ws):
 
     elif c == 'update_phpsessid':
         ps = cmd.get('phpsessid', '').strip()
+        csrf = cmd.get('csrf_token')
         bridge.accounts.set_phpsessid(ps)
+        if csrf is not None:
+            bridge.accounts.set_csrf_token(str(csrf).strip())
         write_log(f"PHPSESSID updated ({len(ps)} chars)", 'info')
         await ws.send_str(json.dumps({
             'type': 'phpsessid_updated', 'phpsessid': ps},

@@ -30,6 +30,7 @@ let searchRelatedTags = [];
 let searchTagPixpedia = null;
 let searchDataKey = "";
 let ivCaptionId = "";
+let ivCommentId = "";
 
 function computeSearchKey(tag, target, sort, page, pages, mode) {
     return [
@@ -102,6 +103,7 @@ const tableItemGetters = {
     "recommend-list": () => recommendItems,
     "follow-list": () => followItems,
     "user-detail-list": () => userDetailItems,
+    "user-detail-novel-list": () => userDetailNovel,
     "following-list": () => followingItems,
     "account-bookmarks": () =>
         currentAccountProfile ? currentAccountProfile.bookmarks || [] : [],
@@ -352,6 +354,14 @@ function handleMessage(msg) {
             if (ivCaptionId && String(msg.id) === String(ivCaptionId)) {
                 applyIllustCaption(msg.caption, msg.caption_parts);
             }
+            break;
+        case "illust_comments":
+            if (ivCommentId && String(msg.id) === String(ivCommentId)) {
+                renderIvComments(msg);
+            }
+            break;
+        case "comment_posted":
+            handleCommentPosted(msg);
             break;
         case "illust_detail":
             if (
@@ -889,11 +899,16 @@ function getSelectionInfo() {
     return null;
 }
 
+function getSelectedRows(containerId) {
+    const container = document.getElementById(containerId);
+    if (!container) return [];
+    return container.querySelectorAll(".work-card.selected, tr.selected");
+}
+
 function getSelectionCount() {
     const info = getSelectionInfo();
     if (!info) return 0;
-    const container = document.getElementById(info.containerId);
-    return container ? container.querySelectorAll("tr.selected").length : 0;
+    return getSelectedRows(info.containerId).length;
 }
 
 function updateSelectionCount() {
@@ -918,8 +933,8 @@ function onFloatBallClick() {
 
 function enqueueSelected(containerId, items) {
     const selected = [];
-    document.querySelectorAll(`#${containerId} tr.selected`).forEach((tr) => {
-        const it = items[parseInt(tr.dataset.idx)];
+    getSelectedRows(containerId).forEach((row) => {
+        const it = items[parseInt(row.dataset.idx)];
         if (it) selected.push(it);
     });
     if (!selected.length) return toast(t("toast_no_select"), "error");
@@ -935,9 +950,9 @@ function enqueueSelected(containerId, items) {
     });
     send({ cmd: "add_items", items: payload });
 
-    document.querySelectorAll(`#${containerId} tr.selected`).forEach((tr) => {
-        tr.classList.remove("selected");
-        updateCheckboxIcon(tr);
+    getSelectedRows(containerId).forEach((row) => {
+        row.classList.remove("selected");
+        updateCheckboxIcon(row);
     });
     lastCheckedIdx[containerId] = null;
     updateSelectionCount();
@@ -963,18 +978,20 @@ const USER_COLUMNS = [
     { key: "is_followed", get: "th_followed", numeric: false },
 ];
 
+const NOVEL_COLUMNS = [
+    { key: "id", get: "th_pid", numeric: true },
+    { key: "title", get: "th_title", numeric: false },
+    { key: "text_length", get: "th_words", numeric: true },
+    { key: "author", get: "th_author", numeric: false },
+    { key: "bookmarks", get: "th_bookmarks", numeric: true },
+    { key: "tags", get: "th_tags", numeric: false },
+    { key: "date", get: "th_date", numeric: false },
+];
+
 const TABLE_COLUMNS = {
     "ranking-list": WORK_COLUMNS,
     "search-list-illust": WORK_COLUMNS,
-    "search-list-novel": [
-        { key: "id", get: "th_pid", numeric: true },
-        { key: "title", get: "th_title", numeric: false },
-        { key: "text_length", get: "th_words", numeric: true },
-        { key: "author", get: "th_author", numeric: false },
-        { key: "bookmarks", get: "th_bookmarks", numeric: true },
-        { key: "tags", get: "th_tags", numeric: false },
-        { key: "date", get: "th_date", numeric: false },
-    ],
+    "search-list-novel": NOVEL_COLUMNS,
     "recommend-list": WORK_COLUMNS,
     "follow-list": WORK_COLUMNS,
     "user-detail-list": [
@@ -986,6 +1003,7 @@ const TABLE_COLUMNS = {
         { key: "tags", get: "th_tags", numeric: false },
         { key: "date", get: "th_date", numeric: false },
     ],
+    "user-detail-novel-list": NOVEL_COLUMNS,
     "following-list": [
         { key: "id", get: "th_uid", numeric: true },
         { key: "name", get: "th_name", numeric: false },
@@ -1002,6 +1020,7 @@ const sortState = {
     "recommend-list": { col: null, asc: true },
     "follow-list": { col: null, asc: true },
     "user-detail-list": { col: null, asc: true },
+    "user-detail-novel-list": { col: null, asc: true },
     "following-list": { col: null, asc: true },
     "account-bookmarks": { col: null, asc: true },
 };
@@ -1078,6 +1097,212 @@ function applySort(containerId) {
     renderTable(containerId, items);
 }
 
+// ============ Work card list ============
+const CARD_SORT_KEYS = [
+    { key: "id", get: "th_pid", defaultDesc: true },
+    { key: "date", get: "th_date", defaultDesc: true },
+    { key: "author", get: "th_author", defaultDesc: false },
+    { key: "bookmarks", get: "th_bookmarks", defaultDesc: true },
+    { key: "views", get: "th_views", defaultDesc: true },
+];
+
+// 作品列表视图模式：card（卡片）/ list（表格），每个容器独立
+const viewModes = {};
+
+function getViewMode(containerId) {
+    return viewModes[containerId] || "card";
+}
+
+function toggleViewMode(containerId) {
+    viewModes[containerId] =
+        getViewMode(containerId) === "card" ? "list" : "card";
+    renderTable(containerId, tableItemGetters[containerId]());
+}
+
+// 排序栏：卡片/列表模式共用，包含视图切换按钮
+function buildSortBar(containerId) {
+    const state = sortState[containerId] || { col: null, asc: true };
+    const cols = TABLE_COLUMNS[containerId] || [];
+    const sortKeys = CARD_SORT_KEYS.filter((k) =>
+        cols.some((c) => c.key === k.key),
+    );
+    const mode = getViewMode(containerId);
+    const dirLabel = state.col
+        ? state.asc
+            ? `↑ ${t("sort_asc")}`
+            : `↓ ${t("sort_desc")}`
+        : `↕ ${t("sort_default")}`;
+    return `
+        <div class="card-sort-bar">
+            <div class="card-sort-dir">
+                <button class="card-sort-btn${state.col ? " active" : ""}" type="button"
+                    onclick="toggleSortDir('${containerId}')">${dirLabel}</button>
+            </div>
+            <div class="card-sort-items">
+                ${sortKeys
+                    .map(
+                        (k) =>
+                            `<button class="card-sort-btn${state.col === k.key ? " active" : ""}" type="button"
+                    onclick="setCardSort('${containerId}', '${k.key}')">${t(k.get)}</button>`,
+                    )
+                    .join("")}
+            </div>
+            <button class="card-sort-btn card-sort-mode${mode === "list" ? " active" : ""}"
+                type="button" onclick="toggleViewMode('${containerId}')">
+                ${mode === "card" ? t("view_mode_list") : t("view_mode_card")}
+            </button>
+        </div>`;
+}
+
+function getThumbUrl(it) {
+    const slim = it._slim_illust || {};
+    const sp = slim.meta_single_page || {};
+    if (sp.original_image_url) return sp.original_image_url;
+    if (Array.isArray(slim.meta_pages) && slim.meta_pages.length) {
+        const u = slim.meta_pages[0].image_urls || {};
+        return u.original || u.large || u.medium || "";
+    }
+    const u = slim.image_urls || {};
+    return u.medium || u.square_medium || u.large || it.thumbnail || "";
+}
+
+function setCardSort(containerId, key) {
+    const state = sortState[containerId];
+    if (!state) return;
+    const def = CARD_SORT_KEYS.find((k) => k.key === key);
+    if (state.col === key) {
+        state.asc = !state.asc;
+    } else {
+        state.col = key;
+        state.asc = def ? !def.defaultDesc : true;
+    }
+    applySort(containerId);
+}
+
+function toggleSortDir(containerId) {
+    const state = sortState[containerId];
+    if (!state) return;
+    state.asc = !state.asc;
+    if (state.col) applySort(containerId);
+    else renderTable(containerId, tableItemGetters[containerId]());
+}
+
+function renderWorkCards(containerId, items, opts) {
+    const selectable = opts ? opts.selectable !== false : true;
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    if (!sortState[containerId]) {
+        sortState[containerId] = { col: null, asc: true };
+    }
+    if (!items.length) {
+        container.innerHTML = `<div class="empty-msg">${t("no_result")}</div>`;
+        updateSelectionCount();
+        return;
+    }
+
+    const selectedIds = new Set();
+    if (selectable) {
+        container.querySelectorAll(".work-card.selected").forEach((el) => {
+            selectedIds.add(String(el.dataset.id));
+        });
+    }
+
+    const sortBar = buildSortBar(containerId);
+
+    const cards = items
+        .map((it, idx) => {
+            const isNovel = it.type === "novel";
+            const checked = selectedIds.has(String(it.id));
+            const thumb = getThumbUrl(it);
+            const thumbHtml = thumb
+                ? `<img src="/proxy_image?url=${encodeURIComponent(thumb)}" alt=""
+                     loading="lazy" onerror="this.onerror=null;this.remove();">`
+                : `<div class="thumb-empty">${t("iv_no_preview")}</div>`;
+
+            let badges = "";
+            if (it.is_new) badges += '<span class="badge new">NEW</span>';
+            if (it.ai_generated) badges += '<span class="badge ai">AI</span>';
+            if (it.restriction) {
+                const cls = it.restriction.toLowerCase().replace("-", "");
+                badges += `<span class="badge ${cls}">${it.restriction}</span>`;
+            }
+
+            const titleLink = isNovel
+                ? `<a href="#" data-action="open-novel" data-container="${containerId}"
+                     data-idx="${idx}" title="${t("iv_open_pixiv")}">${escapeHtml(truncate(it.title || "", 80))}</a>`
+                : `<a href="#" data-action="open-illust" data-container="${containerId}"
+                     data-idx="${idx}" title="${t("iv_open_pixiv")}">${escapeHtml(truncate(it.title || "", 80))}</a>`;
+
+            const meta = [`<span class="meta-pid">#${it.id}</span>`];
+            if (it.author) {
+                meta.push(
+                    it.author_id
+                        ? `<a class="user-link meta-author" href="#" data-action="open-user"
+                             data-uid="${it.author_id}">${escapeHtml(it.author)}</a>`
+                        : `<span class="meta-author">${escapeHtml(it.author)}</span>`,
+                );
+            }
+            if (isNovel) {
+                meta.push(
+                    `<span>${t("th_words")} ${formatNum(it.text_length || 0)}</span>`,
+                );
+            } else {
+                meta.push(`<span>${t("th_pages")} ${it.page_count || 1}</span>`);
+            }
+            meta.push(
+                `<span>${t("th_bookmarks")} ${formatNum(it.bookmarks || 0)}</span>`,
+            );
+            if (it.views !== undefined && it.views !== null) {
+                meta.push(`<span>${t("th_views")} ${formatNum(it.views || 0)}</span>`);
+            }
+            if (it.date) meta.push(`<span>${escapeHtml(it.date)}</span>`);
+
+            // 作品标签（最多 6 个，超出显示 +N）
+            const tagList = (Array.isArray(it.tags) ? it.tags : [])
+                .map((x) => (typeof x === "string" ? x : (x && x.name) || ""))
+                .filter(Boolean);
+            const tagHtml = tagList.length
+                ? `<div class="work-card-tags">${tagList
+                      .slice(0, 6)
+                      .map(
+                          (tg) =>
+                              `<span class="tag tag-clickable" data-action="tag-search" data-tag="${escapeHtml(tg)}">${escapeHtml(truncate(tg, 14))}</span>`,
+                      )
+                      .join("")}${
+                      tagList.length > 6
+                          ? `<span class="tag work-card-tag-more">+${tagList.length - 6}</span>`
+                          : ""
+                  }</div>`
+                : "";
+
+            const openCall = isNovel
+                ? `openNovelViewer(${it.id})`
+                : `openIllustViewer('${containerId}', ${idx})`;
+
+            return `<div class="work-card${checked ? " selected" : ""}" data-idx="${idx}"
+                data-id="${it.id}" onclick="${openCall}">
+                <div class="work-card-thumb">${thumbHtml}</div>
+                <div class="work-card-info">
+                    <div class="work-card-title">${titleLink}${badges}</div>
+                    <div class="work-card-meta">${meta.join("")}</div>
+                    ${tagHtml}
+                </div>
+                ${
+                    selectable
+                        ? `<div class="work-card-check"><img class="row-checkbox"
+                    src="/ui_icons/${checked ? "selected" : "unselected"}.svg" alt=""
+                    data-action="toggle-checkbox" data-container="${containerId}"
+                    data-idx="${idx}"></div>`
+                        : ""
+                }
+            </div>`;
+        })
+        .join("");
+
+    container.innerHTML = `${sortBar}<div class="card-list">${cards}</div>`;
+    updateSelectionCount();
+}
+
 // ============ Table render ============
 function renderTable(containerId, items, opts) {
     const selectable = opts ? opts.selectable !== false : true;
@@ -1092,6 +1317,15 @@ function renderTable(containerId, items, opts) {
         console.error("renderTable: missing TABLE_COLUMNS entry:", containerId);
         return;
     }
+    // 作品列表：卡片视图走 renderWorkCards，列表视图走表格 + 排序栏
+    const isWorkList = TABLE_COLUMNS[containerId].some(
+        (c) => c.key === "title",
+    );
+    if (isWorkList && getViewMode(containerId) === "card") {
+        renderWorkCards(containerId, items, opts);
+        return;
+    }
+    const workSortBar = isWorkList ? buildSortBar(containerId) : "";
     if (!sortState[containerId]) {
         sortState[containerId] = { col: null, asc: true };
     }
@@ -1249,7 +1483,7 @@ function renderTable(containerId, items, opts) {
         })
         .join("");
 
-    container.innerHTML = `<table><thead><tr>${thead}</tr></thead><tbody>${rows}</tbody></table>`;
+    container.innerHTML = `${workSortBar}<table><thead><tr>${thead}</tr></thead><tbody>${rows}</tbody></table>`;
     updateSelectionCount();
 }
 
@@ -1267,7 +1501,9 @@ function onCheckboxClick(evt, containerId, idx) {
 
     const container = document.getElementById(containerId);
     if (!container) return;
-    const rows = container.querySelectorAll("tr[data-idx]");
+    const rows = container.querySelectorAll(
+        "tr[data-idx], .work-card[data-idx]",
+    );
     if (!rows[idx]) return;
 
     const lastIdx = lastCheckedIdx[containerId];
@@ -1337,7 +1573,10 @@ document.addEventListener(
             e.preventDefault();
             e.stopPropagation();
             const idx = parseInt(target.dataset.idx, 10);
-            const it = searchNovelItems[idx];
+            const containerId = target.dataset.container || "";
+            const getter = tableItemGetters[containerId];
+            const list = getter ? getter() : searchNovelItems;
+            const it = list[idx];
             if (it) openNovelViewer(it.id);
             return;
         }
@@ -2835,6 +3074,15 @@ function closeIllustViewer() {
     }
 }
 
+// 在新标签页打开当前页原始尺寸图像（经本地代理，保证 pixiv 原图可访问）
+function openImageInNewTab() {
+    const page = ivState.pages[ivState.pageIdx];
+    if (!page) return;
+    const url = page.primary || page.fallback;
+    if (!url) return;
+    window.open(`/proxy_image?url=${encodeURIComponent(url)}`, "_blank");
+}
+
 function illustViewerPrev() {
     if (ivState.idx > 0) {
         ivState.idx--;
@@ -2955,6 +3203,132 @@ function renderIllustViewer() {
     renderIvUser(user, it);
     renderIvActions(it);
     closeShareMenu();
+
+    // 评论：切换作品时重新拉取
+    ivCommentId = String(it.id || "");
+    updateCommentComposer(it);
+    setEl("iv-comment-input", (el) => (el.value = ""));
+    setEl(
+        "iv-comment-list",
+        (el) =>
+            (el.innerHTML = `<div class="empty-hint">${t("loading_comments")}</div>`),
+    );
+    setEl("iv-comments-count", (el) => (el.textContent = ""));
+    if (ivCommentId && isConnected) {
+        send({ cmd: "illust_comments", id: ivCommentId });
+    }
+}
+
+function updateCommentComposer(it) {
+    const slim = (it && it._slim_illust) || {};
+    const closed = Number(slim.comment_access_control || 0) === 1;
+    setEl("iv-comment-input", (el) => (el.disabled = closed));
+    setEl("iv-comment-send", (el) => (el.disabled = closed));
+    setEl(
+        "iv-comment-hint",
+        (el) => (el.style.display = closed ? "" : "none"),
+    );
+}
+
+function renderIvComments(msg) {
+    const container = document.getElementById("iv-comment-list");
+    if (!container) return;
+    const it = ivState.items?.[ivState.idx];
+    // Ajax 表情贴图评论只有 stampId、没有文本，暂不解析贴图资源，直接过滤
+    const comments = (msg.comments || []).filter(
+        (c) => (c.comment || "").trim() !== "",
+    );
+    const selfUid = msg.self_uid;
+    const slim = (it && it._slim_illust) || {};
+    const authorId = (slim.user && slim.user.id) || (it && it.author_id);
+
+    setEl(
+        "iv-comments-count",
+        (el) => (el.textContent = comments.length ? `(${comments.length})` : ""),
+    );
+
+    if (!comments.length) {
+        container.innerHTML = `<div class="empty-hint">${t("iv_no_comments")}</div>`;
+        return;
+    }
+
+    container.innerHTML = comments
+        .map((c) => {
+            const isMe =
+                selfUid !== null &&
+                selfUid !== undefined &&
+                String(c.user_id) === String(selfUid);
+            const isAuthor =
+                authorId !== null &&
+                authorId !== undefined &&
+                String(c.user_id) === String(authorId);
+            let badges = "";
+            if (isMe) {
+                badges += `<span class="iv-comment-badge me">${t("comment_badge_me")}</span>`;
+            }
+            if (isAuthor) {
+                badges += `<span class="iv-comment-badge author">${t("comment_badge_author")}</span>`;
+            }
+            const avatar = c.avatar
+                ? `<img class="iv-comment-avatar"
+                     src="/proxy_image?url=${encodeURIComponent(c.avatar)}" alt=""
+                     onerror="this.onerror=null;this.removeAttribute('src');">`
+                : '<div class="iv-comment-avatar"></div>';
+            const time = (c.create_date || "")
+                .replace("T", " ")
+                .slice(0, 16);
+            const text = escapeHtml(c.comment || "").replace(/\n/g, "<br>");
+            return `<div class="iv-comment">
+                ${avatar}
+                <div class="iv-comment-body">
+                    <div class="iv-comment-head">
+                        <span class="iv-comment-name">${escapeHtml(c.user_name || "")}</span>
+                        ${badges}
+                        <span class="iv-comment-time">${escapeHtml(time)}</span>
+                    </div>
+                    <div class="iv-comment-text">${text}</div>
+                </div>
+            </div>`;
+        })
+        .join("");
+}
+
+function submitComment() {
+    const it = ivState.items?.[ivState.idx];
+    const input = document.getElementById("iv-comment-input");
+    if (!it || !input) return;
+    const text = input.value.trim();
+    if (!text) return toast(t("toast_need_comment"), "error");
+    if (!isConnected) return toast(t("toast_no_connection"), "error");
+    const slim = it._slim_illust || {};
+    const authorId = (slim.user && slim.user.id) || it.author_id || 0;
+    send({
+        cmd: "post_comment",
+        id: it.id,
+        comment: text,
+        author_id: authorId,
+    });
+    setEl("iv-comment-send", (el) => (el.disabled = true));
+}
+
+function handleCommentPosted(msg) {
+    const it = ivState.items?.[ivState.idx];
+    const input = document.getElementById("iv-comment-input");
+    if (it && input) {
+        const closed = !!(
+            it._slim_illust && Number(it._slim_illust.comment_access_control || 0) === 1
+        );
+        setEl("iv-comment-send", (el) => (el.disabled = closed));
+    }
+    if (!msg.success) {
+        toast(t("toast_comment_failed", msg.msg || ""), "error");
+        return;
+    }
+    if (input) input.value = "";
+    toast(t("toast_comment_sent"), "success");
+    if (ivCommentId && String(msg.id) === ivCommentId && isConnected) {
+        send({ cmd: "illust_comments", id: ivCommentId });
+    }
 }
 
 function applyIllustCaption(caption, parts) {
@@ -3303,12 +3677,34 @@ function renderIvImage() {
 }
 
 // Keyboard shortcuts for viewer
+function isEditableTarget(target) {
+    if (!target) return false;
+    const tag = (target.tagName || "").toUpperCase();
+    return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target.isContentEditable
+    );
+}
+
 document.addEventListener("keydown", (e) => {
     const modal = document.getElementById("illust-viewer-modal");
     if (!modal || !modal.classList.contains("show")) return;
 
-    if (e.key === "Escape") closeIllustViewer();
-    else if (e.key === "ArrowLeft" && !e.shiftKey) illustViewerPrev();
+    if (e.key === "Escape") {
+        closeIllustViewer();
+        return;
+    }
+    // 输入框/文本域内方向键保留给光标移动，不触发查看器热键
+    if (isEditableTarget(e.target)) return;
+    if (e.key === "PageUp") {
+        illustViewerPagePrev();
+        e.preventDefault();
+    } else if (e.key === "PageDown") {
+        illustViewerPageNext();
+        e.preventDefault();
+    } else if (e.key === "ArrowLeft" && !e.shiftKey) illustViewerPrev();
     else if (e.key === "ArrowRight" && !e.shiftKey) illustViewerNext();
     else if (e.key === "ArrowLeft" && e.shiftKey) illustViewerPagePrev();
     else if (e.key === "ArrowRight" && e.shiftKey) illustViewerPageNext();
@@ -3577,13 +3973,15 @@ function renderAccount(profile) {
 
     let rtPreview = "",
         rtFull = "",
-        psFull = "";
+        psFull = "",
+        csrfFull = "";
     try {
         const cur = currentAccounts.find((a) => a.is_current);
         if (cur) {
             rtFull = cur.refresh_token || "";
             rtPreview = cur.refresh_token_preview || "";
             psFull = cur.phpsessid || "";
+            csrfFull = cur.csrf_token || "";
         }
     } catch (e) {}
 
@@ -3602,6 +4000,14 @@ function renderAccount(profile) {
             <input type="text" id="account-phpsessid-input"
                    value="${escapeHtml(psFull)}"
                    data-i18n-placeholder="phpsessid_ph">
+            <button class="secondary account-token-btn"
+                    onclick="savePhpsessid()">${t("btn_save")}</button>
+        </div>
+        <div class="account-phpsessid">
+            <span class="account-token-label">${t("account_csrf_token")}</span>
+            <input type="text" id="account-csrf-input"
+                   value="${escapeHtml(csrfFull)}"
+                   data-i18n-placeholder="csrf_ph">
             <button class="secondary account-token-btn"
                     onclick="savePhpsessid()">${t("btn_save")}</button>
         </div>`;
@@ -3767,8 +4173,12 @@ function copyRefreshToken() {
 
 function savePhpsessid() {
     const input = document.getElementById("account-phpsessid-input");
-    if (!input) return;
-    send({ cmd: "update_phpsessid", phpsessid: input.value.trim() });
+    const csrfInput = document.getElementById("account-csrf-input");
+    if (!input && !csrfInput) return;
+    const payload = { cmd: "update_phpsessid" };
+    if (input) payload.phpsessid = input.value.trim();
+    if (csrfInput) payload.csrf_token = csrfInput.value.trim();
+    send(payload);
 }
 
 function openAddAccountModal() {
