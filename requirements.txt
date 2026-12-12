@@ -3,4 +3,5 @@ aiohttp
 beautifulsoup4
 Pillow
 pixivpy3>=3.7.5
+psutil
 tomli; python_version < "3.11"

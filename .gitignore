@@ -10,7 +10,7 @@
 !LICENSE
 !main.py
 !i18n.py
-!app.spec
+!build.spec
 !requirements.txt
 !webui/
 !webui/**

@@ -287,20 +287,15 @@
                         <span class="dl-items-count" id="dl-items-count">(0)</span>
                     </button>
                     <div class="dl-actions-right">
-                        <label data-i18n="dl_preset"></label>
-                        <select id="dl-preset" onchange="onPresetChange()">
-                            <option value="normal" data-i18n="dl_preset_normal"></option>
-                            <option value="high" data-i18n="dl_preset_high"></option>
-                        </select>
                         <label data-i18n="dl_threads"></label>
+                        <input type="number" id="dl-threads" min="1" max="8" value="3" onchange="onThreadsChange()"
+                            style="width:70px">
                         <label data-i18n="dl_ugoira_format"></label>
                         <select id="dl-ugoira-format" onchange="onUgoiraFormatChange()">
                             <option value="gif" data-i18n="ugoira_gif"></option>
                             <option value="apng" data-i18n="ugoira_apng"></option>
                             <option value="webp" data-i18n="ugoira_webp"></option>
                         </select>
-                        <input type="number" id="dl-threads" min="1" max="8" value="3" onchange="onThreadsChange()"
-                            style="width:70px">
                         <button class="secondary" onclick="clearQueue()" data-i18n="btn_clear_queue"></button>
                         <button class="secondary" id="btn-stop" onclick="stopQueue()" data-i18n="btn_stop"></button>
                     </div>
@@ -371,13 +366,6 @@
                     <input type="text" id="cfg-download.dir" style="flex:1">
                 </div>
                 <div class="row">
-                    <label class="label-wide" data-i18n="settings_download_mode"></label>
-                    <select id="cfg-download.mode" style="flex:1">
-                        <option value="normal" data-i18n="dl_preset_normal"></option>
-                        <option value="high" data-i18n="dl_preset_high"></option>
-                    </select>
-                </div>
-                <div class="row">
                     <label class="label-wide" data-i18n="settings_parallel_workers"></label>
                     <input type="number" id="cfg-download.parallel_workers" min="0" max="64" style="width:100px">
                     <span class="hint-text" data-i18n="hint_workers_auto"></span>
@@ -405,6 +393,11 @@
                         <option value="webp" data-i18n="ugoira_webp"></option>
                     </select>
                 </div>
+                <div class="row">
+                    <label class="label-wide" data-i18n="settings_filename_template"></label>
+                    <input type="text" id="cfg-download.filename_template" style="flex:1" placeholder="{pid}_p{page}_{author}_{title}_{publish_time}">
+                </div>
+                <div class="adv-hint" data-i18n="hint_filename_template"></div>
             </div>
 
             <div class="panel">

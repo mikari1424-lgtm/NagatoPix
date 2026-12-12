@@ -60,6 +60,7 @@ let userDetailNovelAll = [];
 let userDetailNovel = [];
 let userDetailActivePane = "illust";
 let dlItemsExpanded = false;
+let logicalCpuCount = 4;
 let lastQueueState = {
     queue: 0,
     failed: 0,
@@ -287,8 +288,17 @@ function ensureHash() {
 function handleMessage(msg) {
     switch (msg.type) {
         case "init":
+            if (msg.cpu_count) logicalCpuCount = msg.cpu_count;
             fillConfig(msg.config);
             updateQueueStatus(msg);
+            setEl(
+                "dl-threads",
+                (el) => (el.max = String(Math.max(1, logicalCpuCount))),
+            );
+            setEl(
+                "cfg-download.parallel_workers",
+                (el) => (el.max = String(Math.max(1, logicalCpuCount))),
+            );
             if (msg.config.theme) applyTheme(msg.config.theme);
             if (msg.ui_state && !hasRestoredUiState) {
                 restoreUiState(msg.ui_state);
@@ -296,7 +306,9 @@ function handleMessage(msg) {
             }
             if (msg.items) {
                 queueItems = msg.items;
-                renderQueueItems();
+                updateQueueItemsCount();
+                refreshQueueSummary();
+                if (dlItemsExpanded) renderQueueItems();
             }
             if (!hasInitialRouteApplied) {
                 hasInitialRouteApplied = true;
@@ -313,7 +325,9 @@ function handleMessage(msg) {
             break;
         case "queue_items":
             queueItems = msg.items || [];
-            renderQueueItems();
+            updateQueueItemsCount();
+            refreshQueueSummary();
+            if (dlItemsExpanded) scheduleQueueItemsRender();
             break;
 
         case "search_result":
@@ -378,6 +392,7 @@ function handleMessage(msg) {
             break;
 
         case "config":
+            if (msg.cpu_count) logicalCpuCount = msg.cpu_count;
             fillConfig(msg.data);
             break;
         case "success":
@@ -737,14 +752,43 @@ function renderTokenHelp() {
 }
 
 // ============ Queue status / 队列状态 ============
+// Summary progress = finished items + the overall task share of running
+// items (task_progress), so the top bar stays monotonic while each item's
+// own bar restarts per file and tracks transferred bytes of that file.
+// 摘要进度 = 已完成项 + 下载中项的整体任务进度（task_progress）；单项进度条
+// 则按当前文件已下载字节显示，切换文件时从 0 重新开始。
+function computeActiveFromItems() {
+    let count = 0;
+    let sum = 0;
+    for (const it of queueItems || []) {
+        if (it && it.status === "processing") {
+            count += 1;
+            const live = it.task_progress != null ? it.task_progress : it.progress;
+            sum += Number(live) || 0;
+        }
+    }
+    return { count, sum };
+}
+
+function refreshQueueSummary() {
+    const { count, sum } = computeActiveFromItems();
+    const q = lastQueueState.queue || 0;
+    const p = lastQueueState.processed || 0;
+    const total = q + p + count;
+    const done = p + sum / 100;
+    const pct = total > 0 ? (done / total) * 100 : 0;
+    setEl("progress-fill", (el) => (el.style.width = pct.toFixed(1) + "%"));
+    setEl("dl-pct", (el) => (el.textContent = pct.toFixed(1) + "%"));
+}
+
 function updateQueueStatus(payload) {
     const q = payload.queue || 0;
     const f = payload.failed || 0;
     const p = payload.processed || 0;
     const running = payload.running || false;
     const stopping = payload.stopping || false;
-    const mode = payload.mode || "normal";
     const workers = payload.workers || 1;
+    if (payload.cpu_count) logicalCpuCount = payload.cpu_count;
     const retryPass = payload.retry_pass || 0;
     const maxRetry = payload.max_retry || 3;
 
@@ -759,12 +803,7 @@ function updateQueueStatus(payload) {
     };
 
     updateSelectionCount();
-
-    const total = q + p;
-    const pct = total > 0 ? (p / total) * 100 : 0;
-
-    setEl("progress-fill", (el) => (el.style.width = pct.toFixed(1) + "%"));
-    setEl("dl-pct", (el) => (el.textContent = pct.toFixed(1) + "%"));
+    refreshQueueSummary();
     setEl("dl-remaining", (el) => (el.textContent = t("dl_remaining_fmt", q)));
 
     setEl("dl-failed-line", (el) => {
@@ -774,10 +813,9 @@ function updateQueueStatus(payload) {
 
     updateDownloadStatusText();
 
-    setEl("dl-preset", (el) => (el.value = mode));
     setEl("dl-threads", (el) => {
         el.value = workers;
-        el.disabled = mode === "normal";
+        el.max = String(Math.max(1, logicalCpuCount));
     });
 
     const stopBtn = document.getElementById("btn-stop");
@@ -3174,10 +3212,27 @@ function toggleDownloadItems() {
     if (dlItemsExpanded) renderQueueItems();
 }
 
+// Queue items are pushed very often while downloading (byte-level
+// progress), so renders are coalesced into one animation frame.
+// 下载中进度推送很频繁，渲染合并到下一帧，避免整表反复重建。
+let queueItemsRenderQueued = false;
+
+function scheduleQueueItemsRender() {
+    if (queueItemsRenderQueued) return;
+    queueItemsRenderQueued = true;
+    requestAnimationFrame(() => {
+        queueItemsRenderQueued = false;
+        if (dlItemsExpanded) renderQueueItems();
+    });
+}
+
+function updateQueueItemsCount() {
+    setEl("dl-items-count", (el) => (el.textContent = `(${queueItems.length})`));
+}
+
 function renderQueueItems() {
     const list = document.getElementById("dl-items-list");
-    const countEl = document.getElementById("dl-items-count");
-    if (countEl) countEl.textContent = `(${queueItems.length})`;
+    updateQueueItemsCount();
     if (!list) return;
 
     if (!queueItems.length) {
@@ -3239,16 +3294,6 @@ function renderQueueItems() {
         .join("");
 }
 
-function onPresetChange() {
-    const mode = document.getElementById("dl-preset").value;
-    send({ cmd: "set_download_mode", mode });
-    const ti = document.getElementById("dl-threads");
-    if (ti) {
-        ti.disabled = mode === "normal";
-        if (mode === "normal") ti.value = 1;
-    }
-}
-
 function onUgoiraFormatChange() {
     const v = document.getElementById("dl-ugoira-format")?.value;
     if (!v) return;
@@ -3258,7 +3303,10 @@ function onUgoiraFormatChange() {
 function onThreadsChange() {
     const v = Math.max(
         1,
-        Math.min(8, parseInt(document.getElementById("dl-threads").value) || 1),
+        Math.min(
+            Math.max(1, logicalCpuCount),
+            parseInt(document.getElementById("dl-threads").value) || 1,
+        ),
     );
     document.getElementById("dl-threads").value = v;
     send({ cmd: "save_config", data: { "download.parallel_workers": v } });
@@ -3590,13 +3638,13 @@ function submitAddAccount() {
 // ============ Config ============
 const CONFIG_KEYS = [
     "download.dir",
-    "download.mode",
     "download.parallel_workers",
     "download.delay",
     "download.max_retries",
     "download.metadata_cache",
     "download.overwrite_existing",
     "download.ugoira_format",
+    "download.filename_template",
     "api.request_delay",
     "api.parallel_requests",
     "api.max_results",

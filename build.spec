@@ -164,6 +164,7 @@ HIDDEN_IMPORTS = [
     'tomli',
     'PIL',
     'Pillow',
+    'psutil',
 ]
 
 

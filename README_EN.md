@@ -59,17 +59,18 @@ The core difference is not "more features" — it is **design philosophy**. The 
 
 ### Download
 
-- **Parallel queue**: 1–8 workers (high-speed mode), per-artwork granularity
+- **Parallel queue**: 1–N workers (N = logical CPU count, defaults to half), per-artwork granularity
 - **Global rate-limit sync**: any worker hitting a rate limit pauses all workers
 - **Queue persistence**: real-time save after each task; resume from `session.json`
 - **Auto-start**: if saved tasks exist at startup, the queue starts automatically
 - **Failure retry**: uses `-m` to ignore minor errors and exports JSON metadata
 - **History**: last 2000 downloads archived to `history.json`
-- **Download tab**: live progress bar, detailed stats, preset toggle, thread count
+- **Download tab**: live progress bar, detailed stats, thread count
 
 ### Metadata
 
 - **Full ExifTool write**: title, author, tags, date, URL, description
+- **Local time**: Pixiv's UTC+9 timestamps are converted to the machine's time zone (lists / history, metadata dates, `{publish_time}` in filename templates, novel frontmatter)
 - **AI / R-15 / R-18 / R-18G markers**: written to XMP-dc:subject and EXIF:XPKeywords
 - **Original filenames preserved**
 - **Line breaks preserved**: `<br/>` correctly converted to newlines
@@ -216,11 +217,10 @@ In any result list:
 Switch to the "Download" tab:
 
 - **Progress summary**: percentage + remaining count + progress bar + failed count + status
-- **Item list**: PID, title, status and progress per item (collapsible)
-- **Preset toggle**:
-  - "Normal": single-threaded, stable
-  - "High-speed": 1–8 parallel workers
+- **Item list**: PID, title, status and progress per item (collapsible); each item's percentage follows "downloaded bytes / total bytes" of the current file (restarts at 0 when switching files), while the summary bar follows the overall task progress; the list shows every task sorted as failed → downloading → done → not started
+- **Thread count**: `0` means auto (half of the logical CPU count); a manual value is capped at the logical CPU count. If the value exceeds the current machine's logical CPU count after switching devices, it is clamped and written back at startup
 - **Ugoira format**: GIF / APNG / WebP
+- **Filename template** (Settings → Download): auto-rename with `{pid}` / `{page}` / `{title}` / `{author}` / `{publish_time}`; leave empty to keep the original filename
 - **Actions**: clear queue, stop
 
 **`+` button bottom-right**: opens the "Add Task" modal:
@@ -232,7 +232,7 @@ Switch to the "Download" tab:
 
 The Settings tab is split into four sections (matching `[download]` / `[api]` / `[preferences]` / `[network]` in `config.toml`):
 
-- **Download**: directory, normal/high-speed mode, worker count, download delay, max retries, metadata cache, overwrite existing files, ugoira export format (GIF / APNG / WebP)
+- **Download**: directory, worker count (`0` = auto, half of logical CPUs, capped at the logical CPU count), download delay, max retries, metadata cache, overwrite existing files, ugoira export format (GIF / APNG / WebP), filename template (`{pid}` / `{page}` (1-based) / `{title}` / `{author}` / `{publish_time}`, empty keeps the original name)
 - **API**: request delay, parallel requests, default result count, Web Ajax mode (auto / disabled)
 - **Preferences**: UI language (auto / 简体中文 / English), theme (dark / light)
 - **Network**: proxy (socks5 / socks4 / http), start port
@@ -311,6 +311,7 @@ aiohttp
 beautifulsoup4
 Pillow
 pixivpy3>=3.7.5
+psutil
 tomli; python_version < "3.11"
 ```
 
@@ -354,7 +355,7 @@ A: The program starts from the configured start port (default 8765) and scans fo
 A: Check the console for errors, or visit `http://127.0.0.1:<port>/` manually.
 
 **Q: Downloads are slow?**
-A: Switch to "High-speed" preset in the Download tab, and increase thread count (max 8).
+A: Increase the thread count (capped at the logical CPU count; `0` means auto = half), and make sure the proxy works.
 
 **Q: Why does bookmark filtering only apply to current results?**
 A: Server-side bookmark filtering requires Pixiv Premium. For regular users it is silently ignored. This program therefore performs client-side filtering. To filter a larger set, increase the "Pages" value first to fetch more results.

@@ -26,7 +26,7 @@ import html as html_lib
 import zipfile
 import shutil
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 from urllib.parse import urlparse, parse_qs, unquote, quote
@@ -46,7 +46,7 @@ except ModuleNotFoundError:  # Python < 3.11
 from i18n import t, meta, set_language
 
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 
 
 # ============================================================
@@ -167,13 +167,13 @@ class ConfigManager:
     DEFAULT_CONFIG = {
     'download': {
         'dir': str(Path.home() / "Pictures" / "Pixiv"),
-        'mode': 'normal',
         'parallel_workers': 0,
         'delay': 0.5,
         'max_retries': 3,
         'metadata_cache': True,
         'overwrite_existing': False,
         'ugoira_format': 'gif',
+        'filename_template': '',
     },
     'api': {
         'parallel_requests': 1,
@@ -193,7 +193,7 @@ class ConfigManager:
     }
 
     VALIDATORS = {
-    'download.parallel_workers': ('int', 0, 64),
+    'download.parallel_workers': ('int', 0, 1024),
     'download.delay': ('float', 0.0, 60.0),
     'download.max_retries': ('int', 1, 100),
     'api.parallel_requests': ('int', 1, 8),
@@ -205,7 +205,7 @@ class ConfigManager:
 
     STRING_FIELDS = ('download.dir', 'network.proxy',
                  'preferences.language', 'preferences.theme',
-                 'download.ugoira_format')
+                 'download.ugoira_format', 'download.filename_template')
 
     LEGACY_TOP_KEYS = (
     'download_dir', 'proxy', 'language', 'theme', 'ugoira_format',
@@ -246,8 +246,6 @@ class ConfigManager:
 
         perf = cfg.get('performance') or {}
         if isinstance(perf, dict):
-            if 'download_mode' in perf and 'mode' not in old_dl:
-                dl['mode'] = perf['download_mode']
             if 'parallel_workers' in perf and 'parallel_workers' not in old_dl:
                 dl['parallel_workers'] = perf['parallel_workers']
             if 'download_delay' in perf and 'delay' not in old_dl:
@@ -386,8 +384,7 @@ class ConfigManager:
             prefs['theme'] = 'dark'
 
         dl = result.setdefault('download', {})
-        if dl.get('mode') not in ('normal', 'high'):
-            dl['mode'] = 'normal'
+        dl.pop('mode', None)  # 1.3.4 起不再区分普通 / 高速
         if dl.get('ugoira_format') not in ('gif', 'apng', 'webp'):
             dl['ugoira_format'] = 'gif'
 
@@ -400,19 +397,61 @@ class ConfigManager:
         api['web_ajax_mode'] = mode
 
         return result, errors
+
+    @staticmethod
+    def logical_cpu_count() -> int:
+        """Logical CPU count via psutil, with a stdlib fallback.
+
+        通过 psutil 获取逻辑处理器数量，失败时回退到 os.cpu_count()。
+        """
+        try:
+            import psutil
+            n = psutil.cpu_count(logical=True)
+            if n:
+                return int(n)
+        except Exception:
+            pass
+        try:
+            return int(os.cpu_count() or 1)
+        except Exception:
+            return 1
+
+    def effective_workers(self) -> int:
+        return max(1, int(self.config['download'].get(
+            '_resolved_workers', 1)))
+
     def _resolve_auto_workers(self):
+        """Resolve parallel_workers: 0 → half of logical CPUs; clamp to
+        the logical CPU count when the config was written on a bigger box.
+
+        0 表示自动（逻辑处理器的一半）；配置值超过逻辑处理器数量时自动
+        clamp 并写回配置，避免换设备后开出过多线程。
+        """
+        logical = self.logical_cpu_count()
         pw = self.config['download'].get('parallel_workers', 0)
-        if pw == 0:
-            try:
-                import psutil
-                logical = psutil.cpu_count(logical=True) or 4
-                detected = max(1, min(8, logical // 2))
-            except Exception:
-                detected = 3
-            self.config['download']['_resolved_workers'] = detected
-            write_log(f"Auto worker count: {detected}", 'info')
+        if not isinstance(pw, int) or isinstance(pw, bool) or pw <= 0:
+            resolved = max(1, logical // 2)
         else:
-            self.config['download']['_resolved_workers'] = pw
+            resolved = max(1, min(pw, logical))
+            if resolved != pw:
+                self.config['download']['parallel_workers'] = resolved
+                write_log(
+                    f"parallel_workers clamped {pw} -> {resolved} "
+                    f"(logical CPUs: {logical})", 'warn')
+                self.save()
+        self.config['download']['_resolved_workers'] = resolved
+        write_log(f"Auto worker count: {resolved}", 'info')
+
+    def public_config(self) -> dict:
+        """Config sent to the frontend (internal ``_`` keys stripped).
+
+        发送给前端的配置副本：去掉内部 `_resolved_workers` 等键，
+        0 仍表示自动，由前端提示文字说明。
+        """
+        cfg = json.loads(json.dumps(self.config))
+        dl = cfg.get('download') or {}
+        dl.pop('_resolved_workers', None)
+        return cfg
 
     def effective_language(self) -> str:
         lang = self.config.get('preferences', {}).get('language', 'auto')
@@ -813,10 +852,32 @@ def append_history(entry):
             write_log(t('history_save_failed', error=str(e)), 'error')
 
 
-def format_date(s):
+_PIXIV_TZ = timezone(timedelta(hours=9))
+
+
+def localize_time(s, fmt='%Y-%m-%d %H:%M:%S'):
+    """Pixiv timestamps are JST (ISO 8601); convert them to local time.
+
+    把 Pixiv 返回的 UTC+9 时间转换为本机时区；无时区信息时按 JST 处理。
+    """
     if not s:
         return ''
-    return s.replace('T', ' ')[:19]
+    src = str(s).strip()
+    try:
+        dt = datetime.fromisoformat(src.replace('Z', '+00:00'))
+    except ValueError:
+        return src.replace('T', ' ')[:19]
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_PIXIV_TZ)
+    try:
+        dt = dt.astimezone()
+    except (OSError, OverflowError):
+        pass
+    return dt.strftime(fmt)
+
+
+def format_date(s):
+    return localize_time(s)
 
 
 # ============================================================
@@ -1390,7 +1451,16 @@ class PixivAPI:
         self.ensure_login()
         return self._call_with_retry(self.api.user_follow_del, uid)
 
-    def download_image(self, url, path, headers=None):
+    def download_image(self, url, path, headers=None, progress_cb=None):
+        """
+        Download one file.
+
+        progress_cb(done_bytes, total_bytes) is called at most every ~0.2s
+        while streaming (total_bytes is 0 when the server sends no
+        Content-Length). Exceptions raised by the callback are ignored so
+        that a display problem can never abort a download.
+        下载单个文件；progress_cb 约每 0.2 秒回调一次 (已下载字节, 总字节)。
+        """
         if headers is None:
             headers = {
                 'User-Agent': self.web_ajax.UA if self.web_ajax else
@@ -1400,9 +1470,28 @@ class PixivAPI:
         try:
             r = requests.get(url, headers=headers, stream=True, timeout=30)
             if r.status_code == 200:
+                try:
+                    total = int(r.headers.get('Content-Length') or 0)
+                except (TypeError, ValueError):
+                    total = 0
+                done = 0
+                last_emit = 0.0
                 with open(path, 'wb') as f:
-                    for chunk in r.iter_content(1024):
+                    for chunk in r.iter_content(64 * 1024):
+                        if not chunk:
+                            continue
                         f.write(chunk)
+                        done += len(chunk)
+                        if not progress_cb:
+                            continue
+                        now = time.time()
+                        if now - last_emit >= 0.2 or (total and
+                                                      done >= total):
+                            last_emit = now
+                            try:
+                                progress_cb(done, total)
+                            except Exception:
+                                pass
                 return True
             write_log(t('download_failed', url=f"HTTP {r.status_code}"), 'warn')
             return False
@@ -1844,11 +1933,43 @@ class DownloadWorker:
             self.status_callback(msg, level)
 
     def _current_workers(self) -> int:
-        mode = self.config.get('download.mode', 'normal')
-        if mode == 'normal':
-            return 1
         return max(1, int(
-            self.config.get('download._resolved_workers', 3)))
+            self.config.get('download._resolved_workers', 1)))
+
+    # ---------- Filename template ----------
+    @staticmethod
+    def _safe_filename_part(value, limit=60) -> str:
+        """Make a value safe for Windows filenames / 清洗为 Windows 合法文件名"""
+        s = str(value or '')
+        s = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', s)
+        s = re.sub(r'\s+', ' ', s).strip().strip('.')
+        return s[:limit]
+
+    def _render_filename(self, template, pid, page, title, author,
+                         publish_time, ext) -> str:
+        """
+        Render the filename template.
+        Returns '' when the template is empty / invalid (caller keeps the
+        original naming), otherwise '<rendered><ext>'.
+        渲染文件名模板；模板为空或结果为空时返回 ''，由调用方沿用原命名。
+        """
+        tpl = str(template or '').strip()
+        if not tpl:
+            return ''
+        values = {
+            'pid': str(pid),
+            'page': str(page),
+            'title': self._safe_filename_part(title),
+            'author': self._safe_filename_part(author),
+            'publish_time': self._safe_filename_part(publish_time, limit=40),
+        }
+        out = tpl
+        for key, val in values.items():
+            out = out.replace('{' + key + '}', val)
+        out = self._safe_filename_part(out, limit=150)
+        if not out:
+            return ''
+        return out + (ext or '')
 
     # ---------- Item status tracking ----------
     def _update_item_status(self, pid, **fields):
@@ -1868,15 +1989,62 @@ class DownloadWorker:
                             break
         self._emit_items_update()
 
+    # Sort weight for the download-items list:
+    # failed → processing → success → pending (queued, not started yet).
+    # 下载项列表排序权重：失败 → 下载中 → 已完成 → 未开始。
+    _STATUS_ORDER = {'failed': 0, 'processing': 1, 'success': 2, 'pending': 3}
+
+    def _build_items_snapshot(self):
+        """Snapshot of every known task: tracked statuses + queued items.
+
+        快照包含所有已知任务：已跟踪状态的项 + 仍在队列中未开始的项，
+        并按 失败 → 下载中 → 已完成 → 未开始 排序。
+        """
+        with self._items_lock:
+            merged = {pid: {'pid': pid, **info}
+                      for pid, info in self.items_status.items()}
+
+        try:
+            with self.url_queue.mutex:
+                queued = list(self.url_queue.queue)
+        except Exception:
+            queued = []
+        for item in queued:
+            if isinstance(item, dict):
+                url = item.get('url') or ''
+            elif isinstance(item, (tuple, list)):
+                url = item[0] if item else ''
+            else:
+                url = item
+            try:
+                typ, pid = self._parse_url(str(url))
+            except Exception:
+                continue
+            if pid in merged:
+                continue
+            merged[pid] = {
+                'pid': pid, 'status': 'pending', 'stage': 'queued',
+                'progress': 0, 'title': '', 'ts': 0, 'type': typ,
+            }
+
+        snapshot = list(merged.values())
+
+        def _order_key(x):
+            status = x.get('status')
+            weight = self._STATUS_ORDER.get(status, 3)
+            if status == 'processing':
+                # Keep running items in a stable "first started first"
+                # order instead of re-sorting on every progress tick.
+                return (weight, -x.get('started_ts', 0))
+            return (weight, -x.get('ts', 0))
+
+        snapshot.sort(key=_order_key)
+        return snapshot
+
     def _emit_items_update(self):
         if not self.items_callback:
             return
-        with self._items_lock:
-            snapshot = [{'pid': pid, **info}
-                        for pid, info in self.items_status.items()]
-        snapshot.sort(key=lambda x: (
-            0 if x.get('status') == 'processing' else 1,
-            -x.get('ts', 0)))
+        snapshot = self._build_items_snapshot()
         try:
             self.items_callback(snapshot)
         except Exception:
@@ -1932,6 +2100,7 @@ class DownloadWorker:
         if n > 0:
             self._emit(t('enqueued_n', n=n), 'info')
             self._save_queue()
+            self._emit_items_update()
             if not self.is_running:
                 self.start()
         return n
@@ -2127,7 +2296,8 @@ class DownloadWorker:
     # ---------- Illust ----------
     def _process_illust(self, iid, cached_meta=None):
         self._update_item_status(iid, status='processing',
-                                 stage='fetching', progress=0, title='')
+                                 stage='fetching', progress=0, title='',
+                                 started_ts=time.time())
 
         info = self._fetch_illust_detail(iid, cached_meta=cached_meta)
         if not info:
@@ -2144,6 +2314,7 @@ class DownloadWorker:
         author = info.get('user', {}).get('name', '')
         author_id = info.get('user', {}).get('id')
         create_date = info.get('create_date', '')
+        local_date = localize_time(create_date)
         caption = info.get('caption', '')
         tags = info.get('tags', [])
         x_restrict = info.get('x_restrict', 0)
@@ -2154,7 +2325,8 @@ class DownloadWorker:
         restr_attrs = info.get('restriction_attributes', [])
 
         self._update_item_status(iid, title=title,
-                                 stage='preparing', progress=5)
+                                 stage='preparing', progress=0,
+                                 task_progress=5)
 
         # Build tags with priority
         tag_names = [x.get('name', '') for x in tags]
@@ -2189,11 +2361,11 @@ class DownloadWorker:
             "EXIF:XPAuthor": author,
             "XMP-dc:subject": final_tags,
             "EXIF:XPKeywords": ",".join(final_tags),
-            "XMP:CreateDate": create_date,
-            "XMP:MetadataDate": create_date,
-            "EXIF:DateTimeOriginal": create_date,
-            "EXIF:CreateDate": create_date,
-            "EXIF:ModifyDate": create_date,
+            "XMP:CreateDate": local_date,
+            "XMP:MetadataDate": local_date,
+            "EXIF:DateTimeOriginal": local_date,
+            "EXIF:CreateDate": local_date,
+            "EXIF:ModifyDate": local_date,
             "XMP-dc:description": desc,
             "EXIF:XPComment":
                 f"{meta('source_url')}: "
@@ -2246,6 +2418,7 @@ class DownloadWorker:
         # Download each page
         saved = []
         total = len(urls_list)
+        template = self.config.get('download.filename_template', '')
         for idx, u in enumerate(urls_list):
             base = u.split('?')[0]
             fname = os.path.basename(base)
@@ -2253,25 +2426,50 @@ class DownloadWorker:
                 ext = os.path.splitext(base)[1] or '.jpg'
                 fname = (f"{iid}{ext}" if page_count == 1
                          else f"{iid}_p{idx+1}{ext}")
+            ext = os.path.splitext(fname)[1] or '.jpg'
+            templated = self._render_filename(
+                template, iid, idx + 1, title, author, local_date, ext)
+            if templated:
+                fname = templated
             sp = self.download_dir / fname
             if sp.exists() and not self.config.get('download.overwrite_existing', False):
                 write_log(t('file_exists', path=str(sp)), 'info')
                 saved.append(sp)
                 self._update_item_status(
-                    iid, stage='downloading',
-                    progress=int(5 + (idx + 1) / total * 80))
+                    iid, stage='downloading', progress=100,
+                    task_progress=int(5 + (idx + 1) / total * 80))
                 continue
 
             write_log(t('downloading', url=u, path=str(sp)), 'info')
+            base_pct = 5 + idx / total * 80
+            span_pct = 80 / total
             self._update_item_status(
-                iid, stage='downloading',
-                progress=int(5 + idx / total * 80))
+                iid, stage='downloading', progress=0,
+                task_progress=int(base_pct))
+            last_pct = [-1]
 
-            if self.api.download_image(u, sp):
+            def _on_bytes(done, size, _iid=iid, _base=base_pct,
+                          _span=span_pct, _last=last_pct):
+                # Item progress = downloaded bytes / total bytes of the
+                # CURRENT file (0..100%). task_progress keeps the whole
+                # artwork's overall share so the summary bar is monotonic.
+                # 单项百分比=当前文件已下载字节/总字节；task_progress 供摘要条。
+                if not size:
+                    return
+                file_pct = min(100, int(done / size * 100))
+                if file_pct <= _last[0]:
+                    return
+                _last[0] = file_pct
+                self._update_item_status(
+                    _iid, stage='downloading',
+                    progress=file_pct,
+                    task_progress=min(85, int(_base + _span * (done / size))))
+
+            if self.api.download_image(u, sp, progress_cb=_on_bytes):
                 write_log(t('download_done', path=str(sp)), 'info')
                 self._update_item_status(
-                    iid, stage='writing_meta',
-                    progress=int(5 + (idx + 1) / total * 80))
+                    iid, stage='writing_meta', progress=100,
+                    task_progress=int(5 + (idx + 1) / total * 80))
                 ok, _ = self.exiftool.write_metadata(
                     sp, metadata, export_json=False)
                 if ok:
@@ -2285,7 +2483,6 @@ class DownloadWorker:
             else:
                 self._update_item_status(
                     iid, status='failed', stage='download',
-                    progress=int(5 + idx / total * 80),
                     error='download_failed')
                 return False, iid, None, metadata
 
@@ -2319,7 +2516,8 @@ class DownloadWorker:
         metadata: exif dict built by _process_illust
         Returns (ok, iid, saved_path, metadata)
         """
-        self._update_item_status(iid, stage='ugoira_meta', progress=10)
+        self._update_item_status(iid, stage='ugoira_meta',
+                                 progress=0, task_progress=10)
 
         meta = self.api.get_ugoira_metadata(iid)
         if not meta:
@@ -2347,7 +2545,14 @@ class DownloadWorker:
         ext_map = {'gif': '.gif', 'apng': '.png', 'webp': '.webp'}
         ugoira_dir = self.download_dir / "ugoira"
         ugoira_dir.mkdir(parents=True, exist_ok=True)
-        out_path = ugoira_dir / f"{iid}_ugoira{ext_map[fmt]}"
+        ext = ext_map[fmt]
+        ugoira_name = self._render_filename(
+            self.config.get('download.filename_template', ''),
+            iid, 1,
+            info.get('title', ''),
+            (info.get('user') or {}).get('name', ''),
+            localize_time(info.get('create_date', '')), ext) or f"{iid}_ugoira{ext}"
+        out_path = ugoira_dir / ugoira_name
 
         if out_path.exists() and not self.config.get('download.overwrite_existing', False):
             write_log(t('file_exists', path=str(out_path)), 'info')
@@ -2359,14 +2564,34 @@ class DownloadWorker:
             tmp = Path(tmpdir)
             zip_path = tmp / f"{iid}.zip"
 
-            self._update_item_status(iid, stage='ugoira_download', progress=20)
-            if not self.api.download_image(zip_url, zip_path):
+            self._update_item_status(iid, stage='ugoira_download',
+                                     progress=0, task_progress=20)
+            last_pct = [-1]
+
+            def _on_zip(done, size, _iid=iid, _last=last_pct):
+                # Item progress = downloaded bytes / total bytes of the zip
+                # (0..100%); task_progress keeps the overall task share.
+                # 单项百分比=zip 已下载字节/总字节；task_progress 供摘要条。
+                if not size:
+                    return
+                file_pct = min(100, int(done / size * 100))
+                if file_pct <= _last[0]:
+                    return
+                _last[0] = file_pct
+                self._update_item_status(
+                    _iid, stage='ugoira_download',
+                    progress=file_pct,
+                    task_progress=min(35, int(20 + 15 * done / size)))
+
+            if not self.api.download_image(zip_url, zip_path,
+                                           progress_cb=_on_zip):
                 self._update_item_status(iid, status='failed',
                                          stage='ugoira_download',
                                          error='zip_download_failed')
                 return False, iid, None, metadata
 
-            self._update_item_status(iid, stage='ugoira_unzip', progress=35)
+            self._update_item_status(iid, stage='ugoira_unzip',
+                                     progress=100, task_progress=35)
             try:
                 with zipfile.ZipFile(zip_path) as zf:
                     zf.extractall(tmp)
@@ -2377,7 +2602,8 @@ class DownloadWorker:
                                          error='unzip_failed')
                 return False, iid, None, metadata
 
-            self._update_item_status(iid, stage='ugoira_compose', progress=50)
+            self._update_item_status(iid, stage='ugoira_compose',
+                                     progress=100, task_progress=50)
             try:
                 durations, images = [], []
                 total = len(frames)
@@ -2401,7 +2627,8 @@ class DownloadWorker:
                     if total <= 20 or idx % 5 == 0 or idx == total - 1:
                         self._update_item_status(
                             iid, stage='ugoira_compose',
-                            progress=int(50 + (idx + 1) / total * 35))
+                            progress=100,
+                            task_progress=int(50 + (idx + 1) / total * 35))
 
                 if not images:
                     write_log(f"ugoira {iid}: no frames loaded", 'warn')
@@ -2433,7 +2660,8 @@ class DownloadWorker:
                                          error='compose_failed')
                 return False, iid, None, metadata
 
-        self._update_item_status(iid, stage='writing_meta', progress=90)
+        self._update_item_status(iid, stage='writing_meta',
+                                 progress=100, task_progress=90)
         ok, _ = self.exiftool.write_metadata(out_path, metadata,
                                              export_json=False)
         if not ok:
@@ -2450,7 +2678,8 @@ class DownloadWorker:
     # ---------- Novel ----------
     def _process_novel(self, nid, cached_meta=None):
         self._update_item_status(nid, status='processing',
-                                 stage='fetching', progress=0, title='')
+                                 stage='fetching', progress=0, title='',
+                                 started_ts=time.time())
 
         info = self.api.get_novel_detail(nid)
         if not info:
@@ -2464,6 +2693,7 @@ class DownloadWorker:
         author_id = user.get('id')
         author_account = user.get('account', '')
         create_date = info.get('create_date', '')
+        local_date = localize_time(create_date)
         caption = info.get('caption', '')
         tags = info.get('tags', []) or []
         x_restrict = info.get('x_restrict', 0) or 0
@@ -2516,7 +2746,10 @@ class DownloadWorker:
         safe_title = re.sub(r'[\\/:*?"<>|]', '_', title)[:80]
         work_dir = self.download_dir / "novels"
         work_dir.mkdir(exist_ok=True)
-        md_path = work_dir / f"{nid}_{safe_title}.md"
+        novel_name = self._render_filename(
+            self.config.get('download.filename_template', ''),
+            nid, 1, title, author, local_date, '.md')
+        md_path = work_dir / (novel_name or f"{nid}_{safe_title}.md")
 
         source_url = f"https://www.pixiv.net/novel/show.php?id={nid}"
         clean_cap = self._clean_caption(caption)
@@ -2528,7 +2761,7 @@ class DownloadWorker:
             'author': author,
             'author_id': author_id,
             'author_account': author_account,
-            'create_date': create_date,
+            'create_date': local_date,
             'tags': final_tags,
             'x_restrict': x_restrict,
             'ai_generated': ai_type == 2,
@@ -2648,8 +2881,8 @@ class WebBridge:
             'processed': self.worker.processed_count,
             'running': self.worker.is_running,
             'stopping': self.worker.should_stop and self.worker.is_running,
-            'mode': self.config.get('download.mode', 'normal'),
             'workers': self.worker._current_workers(),
+            'cpu_count': self.config.logical_cpu_count(),
             'retry_pass': self.worker._retry_pass,
             'max_retry': self.worker._max_retry_passes,
         }
@@ -2962,7 +3195,7 @@ async def handle_command(bridge, cmd, ws):
             duration = None
 
         def _novel_date_ok(it):
-            d = (it.get('create_date') or '')[:10]
+            d = localize_time(it.get('create_date') or '', '%Y-%m-%d')
             if not d:
                 return True
             if start_date and d < start_date:
@@ -4182,7 +4415,8 @@ async def handle_command(bridge, cmd, ws):
     # ---------- Config ----------
     elif c == 'get_config':
         await ws.send_str(json.dumps(
-            {'type': 'config', 'data': bridge.config.config}))
+            {'type': 'config', 'data': bridge.config.public_config(),
+             'cpu_count': bridge.config.logical_cpu_count()}))
 
     elif c == 'save_config':
         for k, v in cmd.get('data', {}).items():
@@ -4200,13 +4434,6 @@ async def handle_command(bridge, cmd, ws):
                 pass
         await ws.send_str(json.dumps(
             {'type': 'success', 'msg': 'Config saved'}))
-        await ws.send_str(json.dumps(bridge._queue_status_payload()))
-
-    elif c == 'set_download_mode':
-        mode = cmd.get('mode', 'normal')
-        if mode not in ('normal', 'high'):
-            mode = 'normal'
-        bridge.config.set('download.mode', mode)
         await ws.send_str(json.dumps(bridge._queue_status_payload()))
 
     elif c == 'test_latency':
@@ -4346,12 +4573,9 @@ async def ws_handler(request):
     try:
         init = bridge._queue_status_payload()
         init['type'] = 'init'
-        init['config'] = bridge.config.config
+        init['config'] = bridge.config.public_config()
         init['ui_state'] = bridge.session.get_ui_state()
-        with bridge.worker._items_lock:
-            init['items'] = [
-                {'pid': pid, **info}
-                for pid, info in bridge.worker.items_status.items()]
+        init['items'] = bridge.worker._build_items_snapshot()
         await ws.send_str(json.dumps(init, ensure_ascii=False))
 
         async for msg in ws:
